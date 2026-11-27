@@ -173,6 +173,76 @@ fn lane_core() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
+/// The system's processor sets of group 0 with the index of the last-level
+/// cache each one is on.
+fn llc_of_sets() -> Vec<(u32, u8)> {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = 0u32;
+    // SAFETY: as for `cpu_sets`.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut sets = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0 {
+            sets.push((set.Id, set.LastLevelCacheIndex));
+        }
+        at += info.Size as usize;
+    }
+    sets
+}
+
+/// The sets of the slowest class that are on a last-level cache of their
+/// own, apart from the one most sets share, where there are two classes and
+/// they are fewer than a quarter of all: the low-power island of an Intel
+/// Core Ultra (Meteor Lake: two cores on the SoC tile, no L3 shared with the
+/// rest). `llc`: the cache index by set id.
+fn island(sets: &[(u32, u8, u8)], llc: &[(u32, u8)]) -> Vec<u32> {
+    let (Some(slow), Some(fast)) = (sets.iter().map(|c| c.1).min(), sets.iter().map(|c| c.1).max()) else {
+        return Vec::new();
+    };
+    if slow == fast {
+        return Vec::new();
+    }
+    let of = |id: u32| llc.iter().find(|s| s.0 == id).map(|s| s.1);
+    let mut counts: Vec<(u8, usize)> = Vec::new();
+    for s in sets {
+        let Some(cache) = of(s.0) else { return Vec::new() };
+        match counts.iter_mut().find(|c| c.0 == cache) {
+            Some(c) => c.1 += 1,
+            None => counts.push((cache, 1)),
+        }
+    }
+    let Some(&(main, _)) = counts.iter().max_by_key(|c| c.1) else {
+        return Vec::new();
+    };
+    let apart: Vec<u32> = sets.iter().filter(|s| s.1 == slow && of(s.0) != Some(main)).map(|s| s.0).collect();
+    if apart.is_empty() || apart.len() * 4 >= sets.len() { Vec::new() } else { apart }
+}
+
+/// `VICTORY_SKIP_LOW_CORES=1`: no thread of the process runs on the
+/// low-power island ([`island`]) unless it asked for it, the title's threads
+/// included. On a Core Ultra 9 185H the title's threads could run on its two
+/// low-power cores, which have no L3 (2026-11-27).
+fn skip_low_cores() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SKIP_LOW_CORES") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_LOW_CORES").is_some_and(|v| v == "1"))
+}
+
 /// Threads that asked: a handle of each, and whether it is the submitting one.
 static ASKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
 
@@ -186,13 +256,22 @@ pub(crate) fn settle() {
     let sets = cpu_sets();
     let fast = fast_of(&sets);
     let one = one_core(&sets).filter(|_| lane_core());
-    let others: &[u32] = one.as_ref().map_or(&[], |o| &o.1);
+    let low = if skip_low_cores() { island(&sets, &llc_of_sets()) } else { Vec::new() };
+    // The process's default: all but the submitting thread's own core and
+    // the low-power island (none left out: all, as the system chooses).
+    let others: Vec<u32> = if one.is_none() && low.is_empty() {
+        Vec::new()
+    } else {
+        let lane: &[u32] = one.as_ref().map_or(&[], |o| &o.0);
+        sets.iter().map(|s| s.0).filter(|id| !lane.contains(id) && !low.contains(id)).collect()
+    };
     let null = std::ptr::null::<u32>();
     // SAFETY: our own process and the system's own set ids (none: all).
     unsafe {
         let at = if others.is_empty() { null } else { others.as_ptr() };
         SetProcessDefaultCpuSets(GetCurrentProcess(), at, others.len() as u32);
     }
+    tracing::info!(low = ?low, "the low-power cores are left to the system (VICTORY_SKIP_LOW_CORES)");
     let helpers: Vec<u32> = match &one {
         Some((own, _)) => fast.iter().copied().filter(|id| !own.contains(id)).collect(),
         None => fast.clone(),
@@ -320,6 +399,28 @@ mod tests {
         // A larger cache of under eight sets: nothing.
         let few: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 4 { 64 * MB } else { 32 * MB })).collect();
         assert!(fast_by_cache(&sets, &few).is_empty());
+    }
+
+    #[test]
+    fn the_low_power_island_is_the_slow_class_on_a_cache_of_its_own() {
+        // Core Ultra 9 185H: six fast cores (two sets each), eight slow ones
+        // on the same cache, two slow ones on a cache of their own.
+        let sets: Vec<(u32, u8, u8)> = (0..12)
+            .map(|n| (256 + n, 1, (n / 2 * 2) as u8))
+            .chain((12..20).map(|n| (256 + n, 0, n as u8)))
+            .chain((20..22).map(|n| (256 + n, 0, n as u8)))
+            .collect();
+        let llc: Vec<(u32, u8)> = (0..22).map(|n| (256 + n, if n < 20 { 0 } else { 20 })).collect();
+        assert_eq!(island(&sets, &llc), [276, 277]);
+        // One cache for all (12900K): nothing.
+        let one: Vec<(u32, u8)> = (0..22).map(|n| (256 + n, 0)).collect();
+        assert!(island(&sets, &one).is_empty());
+        // One class (two complexes alike, each its own cache): nothing.
+        let alike: Vec<(u32, u8, u8)> = (0..32).map(|n| (256 + n, 0, (n / 2) as u8)).collect();
+        let two: Vec<(u32, u8)> = (0..32).map(|n| (256 + n, if n < 16 { 0 } else { 16 })).collect();
+        assert!(island(&alike, &two).is_empty());
+        // Caches not known: nothing.
+        assert!(island(&sets, &[]).is_empty());
     }
 
     #[test]

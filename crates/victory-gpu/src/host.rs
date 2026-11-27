@@ -266,6 +266,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         return Ok(());
     }
     let started = std::time::Instant::now();
+    let share = mapped_share();
+    // Read after the memory was made, before the lock (`VICTORY_MAPPED_SHARE`).
+    let seen = ISSUED.load(Ordering::SeqCst);
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
@@ -311,12 +314,35 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        if share {
+            // A copy sent after this memory was made covers it: the first one
+            // numbered after `seen` was sent after this call read `seen`.
+            let target = if a.value > seen {
+                MAPPED_SHARED.fetch_add(1, Ordering::Relaxed);
+                seen + 1
+            } else {
+                ISSUED.store(a.value + 1, Ordering::SeqCst);
+                a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+                a.value += 1;
+                a.queue.Signal(&a.fence, a.value)?;
+                a.value
+            };
+            let fence = a.fence.clone();
+            // Waited for without the lock, so that others may share this copy
+            // or send theirs (a null event: the call returns once it is reached).
+            drop(aside);
+            if fence.GetCompletedValue() < target {
+                fence.SetEventOnCompletion(target, HANDLE::default())?;
+            }
+        } else {
+            ISSUED.store(a.value + 1, Ordering::SeqCst);
+            a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+            a.value += 1;
+            a.queue.Signal(&a.fence, a.value)?;
+            if a.fence.GetCompletedValue() < a.value {
+                a.fence.SetEventOnCompletion(a.value, a.event)?;
+                WaitForSingleObject(a.event, INFINITE);
+            }
         }
     }
     let us = started.elapsed().as_micros() as u64;
@@ -326,12 +352,34 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms; {} of them shared a copy another call sent (VICTORY_MAPPED_SHARE)",
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
+            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0,
+            MAPPED_SHARED.load(Ordering::Relaxed)
         );
     }
     Ok(())
+}
+
+/// The copies [`mapped`] has sent (the aside queue's fence value, set just
+/// before each is sent).
+static ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The calls of [`mapped`] that waited for a copy another call sent.
+static MAPPED_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_MAPPED_SHARE=1`: calls of [`mapped`] at the same time wait for
+/// one copy instead of one each in turn, and wait without the lock. Each call
+/// sent its own and waited for it under one lock: 97,400 in a run of 6
+/// minutes in the world, 42 s, the longest 542 ms (RTX 4060 Laptop,
+/// 2026-11-27, run 4). A copy sent after the memory was made covers it as
+/// one of its own would.
+fn mapped_share() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_MAPPED_SHARE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_SHARE").is_some_and(|v| v == "1"))
 }
 
 /// Times, microseconds and the longest of [`mapped`].
@@ -941,6 +989,25 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 #[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
+}
+
+/// Diagnostics (`VICTORY_AB=..,VICTORY_D3D12_QUIET`): whether the runtime
+/// may have the driver compile shaders again on its "D3D Background
+/// Thread"s, changed while the title runs. On an RTX 4060 Laptop four of
+/// them took 250 s of the processors' time in two minutes (2026-11-27, run
+/// 3); `VICTORY_D3D12_BACKGROUND=0` switches them off from the start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn background_work(allowed: bool) {
+    let Some(host) = made_host() else { return };
+    let Ok(device6) = host.device.cast::<ID3D12Device6>() else { return };
+    let mode = if allowed {
+        D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED
+    } else {
+        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK
+    };
+    // SAFETY: a live device; no events or tokens asked for.
+    let set = unsafe { device6.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) };
+    tracing::info!(allowed, ok = set.is_ok(), "the host's background shader work changed (VICTORY_D3D12_QUIET)");
 }
 
 /// The host GPU, created on first use; `None` without one (a run then

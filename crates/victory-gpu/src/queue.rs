@@ -1089,6 +1089,19 @@ fn frame_ends() {
             crate::cores::settle();
         }
     }
+    if let Some(on) = crate::ab::pick("VICTORY_SKIP_LOW_CORES") {
+        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+            crate::cores::settle();
+        }
+    }
+    if let Some(quiet) = crate::ab::pick("VICTORY_D3D12_QUIET") {
+        // (starts as the device was made: background work allowed)
+        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WAS.swap(quiet, std::sync::atomic::Ordering::Relaxed) != quiet {
+            crate::host::background_work(!quiet);
+        }
+    }
 }
 
 /// The frame a present shows, and the title's resource it shows.
