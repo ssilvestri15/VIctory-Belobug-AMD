@@ -169,8 +169,19 @@ pub(crate) fn cards() -> bool {
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
-/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
-///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
+/// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
+/// - `< 10 GiB` (8 GB cards, whose WDDM budget is about 7 GiB): `(1, 768)`
+///   MiB. On an RTX 4060 Laptop (budget 7,191 MB, PCIe 4.0 x8) the card
+///   spent 410 of its 730 ms a frame in skinning and cloth compute shaders
+///   that read title buffers of 1 to 16 MiB left in the PC's memory (run 7,
+///   `VICTORY_GPU_TIMING`). With these limits (runs 8 and 9, same scene: 83
+///   copies, 583 MB on the card, +89 MB in use) those shaders left the forty
+///   heaviest, the commands' time went from 700 to 210 ms a frame, and a
+///   normal run's frame from about 570 ms (run 6) to 195-215. The glitches
+///   seen around scene cuts (a violet, overexposed picture for a few frames,
+///   black faces in the dark, wall pictures still blank) were there with
+///   `(16, 512)` too, and the picture settles once the scene has loaded.
+/// - `<= 12 GiB` (10–12 GB cards): `(16, 512)` MiB, the 12 GB baseline.
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
 ///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
@@ -181,9 +192,12 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
         return (16, 512);
     };
     let budget_mb = budget_bytes >> 20;
+    const TEN_GIB_MB: u64 = 10 * 1024;
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
-    if budget_mb <= TWELVE_GIB_MB {
+    if budget_mb < TEN_GIB_MB {
+        (1, 768)
+    } else if budget_mb <= TWELVE_GIB_MB {
         (16, 512)
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 2048)
@@ -211,8 +225,8 @@ fn resolve_card_limits(
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
-/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
+/// Defaults scale with the adapter's local VRAM budget (1 MiB / 768 MiB under
+/// 10 GiB, 16 MiB / 512 MiB on 10-12 GiB budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
 /// on `>= 20 GiB` budgets), and explicit env vars always override.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -5671,6 +5685,8 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let pool = exact_pool();
+    let size = if pool { exact_class(len) } else { len.next_multiple_of(256) };
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
     let (tick, map) = &mut *guard;
     *tick += 1;
@@ -5682,12 +5698,45 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     if map.len() >= MANY {
         // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
+        // slot shows it), and not asked for lately. With the pool their
+        // buffers are kept for the next copies (`VICTORY_EXACT_POOL`).
+        let mut freed: Vec<(ID3D12Resource, usize)> = Vec::new();
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            let keep =
+                Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now;
+            if !keep && pool && shadow.place.is_none() {
+                freed.push((shadow.buffer.clone(), shadow.data as usize));
+            }
+            keep
         });
+        if !freed.is_empty() {
+            give_back_exact(freed);
+        }
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let (buffer, data) = match pool.then(|| take_pooled(size)).flatten() {
+        Some(pooled) => pooled,
+        None if pool => {
+            // Made without the lock: a buffer of the card's driver takes
+            // milliseconds to make, map and wait for, and every thread that
+            // binds a view waited behind it (`VICTORY_EXACT_POOL`).
+            drop(guard);
+            let made = host()?.shared_buffer(size)?;
+            guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, map) = &mut *guard;
+            if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+                // Another thread made it meanwhile: this buffer waits for the next.
+                *used = now;
+                shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+                let shadow = shadow.clone();
+                drop(guard);
+                give_back_exact(vec![(made.0, made.1 as usize)]);
+                return Some(shadow);
+            }
+            made
+        }
+        None => host()?.shared_buffer(size)?,
+    };
+    let (_, map) = &mut *guard;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5696,6 +5745,70 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
+}
+
+/// `VICTORY_EXACT_POOL` (on; `=0` turns it off): the buffers of the copies [`exact`] lets go are
+/// kept for the next ones, and a buffer is made without its lock. A street
+/// in the world asked for 2,400 such copies a frame and made 360, each a
+/// committed buffer made resident and waited for under the one lock: eight
+/// threads that record lists waited 15 s of 18.6 in their long calls there
+/// (`shadow::exact < descriptor::host::view_home`, RTX 4060 Laptop,
+/// 2026-11-27, run 5, timeline at 700 s), and a frame took about a second.
+/// With the pool those waits fell from 13.6 s to 0.4 s in 3 frames and the
+/// frame's median from about 1,030 ms to 645 across four A/B rounds (run 6),
+/// with 21 MB kept and nothing let go.
+fn exact_pool() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_EXACT_POOL") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_POOL").is_none_or(|v| v != "0"))
+}
+
+/// The size of the buffer a copy of `len` bytes gets with the pool: a power
+/// of two from 256 bytes, so that the buffers of copies let go fit others.
+fn exact_class(len: u64) -> u64 {
+    len.max(256).next_power_of_two()
+}
+
+/// Buffers kept for [`exact`]'s copies, by size: each with its mapping (the
+/// address, as a number). Bytes kept in all, at most [`EXACT_POOL_MOST`].
+#[allow(clippy::type_complexity)]
+static EXACT_POOL: Mutex<(u64, BTreeMap<u64, Vec<(ID3D12Resource, usize)>>)> = Mutex::new((0, BTreeMap::new()));
+const EXACT_POOL_MOST: u64 = 256 << 20;
+/// Since the start: copies that took a kept buffer, and buffers let go
+/// because the pool was full.
+pub(crate) static EXACT_POOL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Keeps buffers that nothing else holds (no list, no slot, no copy).
+fn give_back_exact(freed: Vec<(ID3D12Resource, usize)>) {
+    let mut pool = EXACT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for (buffer, data) in freed {
+        // SAFETY: a live buffer.
+        let size = unsafe { buffer.GetDesc() }.Width;
+        if pool.0 + size > EXACT_POOL_MOST {
+            EXACT_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        pool.0 += size;
+        pool.1.entry(size).or_default().push((buffer, data));
+    }
+}
+
+/// A kept buffer of `size` bytes, zeroed as a new one is.
+fn take_pooled(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let (buffer, data) = {
+        let mut pool = EXACT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let found = pool.1.get_mut(&size)?.pop()?;
+        pool.0 -= size;
+        found
+    };
+    EXACT_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the buffer's own mapping, `size` bytes, written by nothing
+    // else (no list or slot held it when it was given back).
+    unsafe { std::ptr::write_bytes(data as *mut u8, 0, size as usize) };
+    Some((buffer, data as *mut u8))
 }
 
 /// Copies of single views' bytes made since the start.
@@ -5710,12 +5823,32 @@ pub(crate) fn exact_line(frames: f64) {
         return;
     }
     let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let pooled = EXACT_POOL.lock().unwrap_or_else(|e| e.into_inner()).0;
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept; \
+         pool (VICTORY_EXACT_POOL is {}): {} copies took a kept buffer since the start, {:.1} MB kept, {} let go when it was full",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        if exact_pool() { "on" } else { "off" },
+        EXACT_POOL_STATS[0].load(Ordering::Relaxed),
+        pooled as f64 / (1 << 20) as f64,
+        EXACT_POOL_STATS[1].load(Ordering::Relaxed)
     );
+}
+
+#[cfg(test)]
+mod exact_pool_tests {
+    use super::exact_class;
+
+    #[test]
+    fn copies_get_power_of_two_buffers_from_256_bytes() {
+        assert_eq!(exact_class(1), 256);
+        assert_eq!(exact_class(256), 256);
+        assert_eq!(exact_class(257), 512);
+        assert_eq!(exact_class(3000), 4096);
+        assert_eq!(exact_class(64 << 20), 64 << 20);
+    }
 }
 
 #[cfg(test)]
@@ -5752,7 +5885,9 @@ mod window_tests {
 
         // Unknown (WARP / query failure) and <= 12 GiB keep the 12 GB baseline.
         assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 512));
+        assert_eq!(default_card_limits_mb(Some(7191 << 20)), (1, 768));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (1, 768));
+        assert_eq!(default_card_limits_mb(Some(10 * GIB)), (16, 512));
         assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
 
