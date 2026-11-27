@@ -5330,6 +5330,9 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                if lo < hi && crate::declared::skip_back(r.shadow.start_address() + lo) {
+                    continue;
+                }
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
@@ -9636,6 +9639,10 @@ impl Meter {
                         put[1],
                         put[2] / 1e6,
                         put[3]
+                    );
+                    tracing::info!(
+                        "what shaders wrote put into title memory per frame, by what the title declared of that memory: {}",
+                        crate::declared::put_back_text(frames)
                     );
                     traffic::line(copy_stats_frames);
                     crate::copystat::log(copy_stats_frames);

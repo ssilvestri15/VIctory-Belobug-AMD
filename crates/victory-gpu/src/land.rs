@@ -583,6 +583,11 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
+    // (`VICTORY_SKIP_WC_BACK`: memory the title only writes keeps the card's
+    // bytes on the card; title memory and `held` both stay as they were.)
+    if crate::declared::skip_back(title) {
+        return 0;
+    }
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
@@ -676,6 +681,7 @@ unsafe fn piece_at(
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    crate::declared::put_back(title, (dwords * 4) as usize);
     dwords * 4
 }
 

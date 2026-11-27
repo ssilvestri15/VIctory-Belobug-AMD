@@ -2395,6 +2395,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     if crate::safecopy::on() {
         PUT[0].fetch_add(1, Ordering::Relaxed);
         PUT[2].fetch_add(merged.len() as u64, Ordering::Relaxed);
+        crate::declared::put_back(at, merged.len());
         let since = crate::watch::changes();
         // SAFETY: title memory; a page of it that is not there fails the
         // put, and the rest is put page by page.
@@ -2429,6 +2430,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     PUT[0].fetch_add(1, Ordering::Relaxed);
     PUT[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
     PUT[2].fetch_add(written as u64, Ordering::Relaxed);
+    crate::declared::put_back(at, written);
     written
 }
 
@@ -4591,6 +4593,11 @@ impl Shadow {
     }
 
     /// The offsets of piece `i` of `span` that lie in the span.
+    /// The title address of the copy's first byte.
+    pub(crate) fn start_address(&self) -> usize {
+        self.start as usize
+    }
+
     pub(crate) fn card_piece(&self, span: &CardSpan, i: u32) -> (usize, usize) {
         card_piece_of(self.start as usize, self.len as usize, span, i)
     }

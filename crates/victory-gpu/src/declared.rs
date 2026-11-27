@@ -1,0 +1,156 @@
+//! What the title says of its memory when it allocates it: the console's page
+//! protection, whose bits above the host's say how each processor reaches it
+//! (`PAGE_GRAPHICS_*`: 0x800 no GPU access, 0x1000 GPU read-only, 0x2000 GPU
+//! read-write, 0x20000 coherent; 0x200 uncached and 0x400 write-combined for
+//! the CPU). `xmem` tells every `XMemVirtualAlloc` here ([`declare`]).
+//!
+//! A PC renderer places memory by such a use: what the CPU only writes goes
+//! up and never comes back, what only the GPU touches stays on the card. The
+//! layer treats every byte as shared both ways; this module is where the
+//! title's own word on it is kept, so that the two can be compared
+//! ([`put_back`] counts what shaders wrote and was put into title memory, by
+//! the class of the memory it went to).
+
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Start -> (end, protection), the latest declaration of each start.
+static REGIONS: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
+
+/// The classes [`class_of`] tells apart, in the order of [`PUT_BACK`].
+pub const CLASSES: [&str; 6] = [
+    "write-combined (the CPU only writes it)",
+    "coherent (shared both ways)",
+    "GPU read-only",
+    "GPU read-write, cached",
+    "CPU only",
+    "not declared",
+];
+
+/// Bytes of shaders' writes put into title memory, by [`CLASSES`].
+pub static PUT_BACK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The title allocated `[at, at + size)` with the console protection
+/// `protect`.
+pub fn declare(at: usize, size: usize, protect: u32) {
+    if at == 0 || size == 0 {
+        return;
+    }
+    let mut map = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    map.insert(at, (at + size, protect));
+}
+
+/// The class of the memory at `at` ([`CLASSES`]).
+pub fn class_of(at: usize) -> usize {
+    let map = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    let Some((_, &(end, protect))) = map.range(..=at).next_back() else {
+        return 5;
+    };
+    if at >= end {
+        return 5;
+    }
+    class_of_protection(protect)
+}
+
+/// [`class_of`] for a protection value.
+fn class_of_protection(protect: u32) -> usize {
+    const WRITE_COMBINED: u32 = 0x400;
+    const COHERENT: u32 = 0x2_0000;
+    const GPU_READ: u32 = 0x1000;
+    const GPU_READ_WRITE: u32 = 0x2000;
+    const GPU_ANY: u32 = 0x800 | GPU_READ | GPU_READ_WRITE | 0x4000 | 0x8000 | 0x1_0000;
+    if protect & GPU_ANY == 0 || protect & GPU_ANY == 0x800 {
+        4
+    } else if protect & WRITE_COMBINED != 0 {
+        0
+    } else if protect & COHERENT != 0 {
+        1
+    } else if protect & GPU_READ_WRITE == 0 && protect & GPU_READ != 0 {
+        2
+    } else {
+        3
+    }
+}
+
+/// `bytes` of what shaders wrote were put into title memory at `at`.
+pub(crate) fn put_back(at: usize, bytes: usize) {
+    let class = class_of(at);
+    PUT_BACK[class].fetch_add(bytes as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if class == 5 {
+        let mut zones = UNDECLARED.lock().unwrap_or_else(|e| e.into_inner());
+        *zones.get_or_insert_with(Default::default).entry(at >> 24).or_default() += bytes as u64;
+    }
+}
+
+/// Diagnostics: bytes put back into memory nobody declared, by 16 MiB zone.
+#[cfg(feature = "diagnostics")]
+static UNDECLARED: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+/// Whether what shaders wrote at `at` stays on the card and is not put into
+/// title memory (`VICTORY_SKIP_WC_BACK=1`; off by default): memory the title
+/// declared write-combined, which its CPU only writes (on the console a read
+/// of it is slow, and engines do not). An experiment: copies of ours made
+/// from those title bytes afterwards see them as the CPU left them.
+///
+/// Measured on an RTX 4060 Laptop (runs 29-31): ~115 MB a frame of what was
+/// put back went to write-combined memory, ~100 MB to memory nobody
+/// declared (two 16 MiB zones), 0.1-0.4 MB to coherent memory. With the
+/// switch the copy-back fell from 42 to 21 MB a frame, but the picture broke
+/// (a character's hair lit wrong, a wall patch dark, ~2,800 draws a frame
+/// instead of ~4,000): the title does not read that memory, our copies do.
+/// For it to hold, the card's side has to be what other copies of those
+/// bytes are made from.
+pub(crate) fn skip_back(at: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WC_BACK").is_some_and(|v| v == "1"));
+    if !on || class_of(at) != 0 {
+        return false;
+    }
+    SKIPPED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Pieces [`skip_back`] left on the card since the last line.
+pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The line's text: MB a frame by class, and the counters reset.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn put_back_text(frames: f64) -> String {
+    let mut parts = Vec::new();
+    for (k, name) in CLASSES.iter().enumerate() {
+        let b = PUT_BACK[k].swap(0, Ordering::Relaxed);
+        if b > 0 {
+            parts.push(format!("{:.1} MB {name}", b as f64 / 1e6 / frames.max(1.0)));
+        }
+    }
+    if let Some(zones) = UNDECLARED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut zones: Vec<_> = zones.into_iter().collect();
+        zones.sort_by_key(|z| std::cmp::Reverse(z.1));
+        let text: Vec<String> =
+            zones.iter().take(5).map(|(z, b)| format!("{:#x}: {:.1} MB", z << 24, *b as f64 / 1e6 / frames.max(1.0))).collect();
+        parts.push(format!("not declared by zone [{}]", text.join(", ")));
+    }
+    let skipped = SKIPPED.swap(0, Ordering::Relaxed);
+    if skipped > 0 {
+        parts.push(format!("{:.0} pieces left on the card (VICTORY_SKIP_WC_BACK)", skipped as f64 / frames.max(1.0)));
+    }
+    parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_console_protections_fall_in_their_classes() {
+        assert_eq!(class_of_protection(0x2404), 0);
+        assert_eq!(class_of_protection(0x1404), 0);
+        assert_eq!(class_of_protection(0x22004), 1);
+        assert_eq!(class_of_protection(0x1004), 2);
+        assert_eq!(class_of_protection(0x2004), 3);
+        assert_eq!(class_of_protection(0x4), 4);
+        assert_eq!(class_of_protection(0x801), 4);
+    }
+}
