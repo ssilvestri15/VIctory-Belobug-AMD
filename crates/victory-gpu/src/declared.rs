@@ -11,7 +11,7 @@
 //! ([`put_back`] counts what shaders wrote and was put into title memory, by
 //! the class of the memory it went to).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -88,69 +88,109 @@ pub(crate) fn put_back(at: usize, bytes: usize) {
 #[cfg(feature = "diagnostics")]
 static UNDECLARED: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
 
-/// Whether what shaders wrote at `at` stays on the card and is not put into
-/// title memory (`VICTORY_SKIP_WC_BACK=1`; off by default): memory the title
-/// declared write-combined, which its CPU only writes (on the console a read
-/// of it is slow, and engines do not). An experiment: copies of ours made
-/// from those title bytes afterwards see them as the CPU left them.
+/// Whether what shaders wrote at `[at, at + len)` stays on the card and is
+/// not put into title memory (`VICTORY_SKIP_WC_BACK=1`; off by default):
+/// memory the title declared write-combined, which its CPU only writes (on
+/// the console a read of it is slow, and engines do not).
 ///
 /// Measured on an RTX 4060 Laptop (runs 29-31): ~115 MB a frame of what was
 /// put back went to write-combined memory, ~100 MB to memory nobody
-/// declared (two 16 MiB zones), 0.1-0.4 MB to coherent memory. With the
-/// switch the copy-back fell from 42 to 21 MB a frame, but the picture broke
-/// (a character's hair lit wrong, a wall patch dark, ~2,800 draws a frame
-/// instead of ~4,000): the title does not read that memory, our copies do.
-/// For it to hold, the card's side has to be what other copies of those
-/// bytes are made from.
-pub(crate) fn skip_back(at: usize) -> bool {
+/// declared (two 16 MiB zones), 0.1-0.4 MB to coherent memory. Leaving all
+/// of it on the card halved the copy-back (42 to 21 MB a frame) but broke the
+/// picture: the title does not read that memory, other copies of ours are
+/// filled from it (run 33: [`note_read`] found exact copies, fills and the
+/// smaller copies reading those pages, ~18 MB a frame).
+///
+/// So the pages are learned: a page left on the card that our code then
+/// reads from title memory ([`note_read`]) is put back from then on. What
+/// was read stale that once is put right by the copy-back after it.
+pub(crate) fn skip_back(at: usize, len: usize) -> bool {
     if !skip_on() || class_of(at) != 0 {
         return false;
     }
+    let needed = NEEDED.read().unwrap_or_else(|e| e.into_inner());
+    if (at >> 12..(at + len.max(1)).div_ceil(4096)).any(|p| needed.contains(&p)) {
+        return false;
+    }
+    drop(needed);
     SKIPPED.fetch_add(1, Ordering::Relaxed);
+    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    for page in at >> 12..(at + len.max(1)).div_ceil(4096) {
+        owned.insert(page);
+    }
     true
 }
 
-/// Diagnostics: the 4 KiB pages of title memory whose bytes the card wrote
-/// and [`skip_back`] left on the card (never forgotten: an upper bound).
-#[cfg(feature = "diagnostics")]
-static CARD_OWNED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+/// The 4 KiB pages of title memory whose bytes the card wrote and
+/// [`skip_back`] left on the card.
+static OWNED: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
 
-/// Diagnostics: bytes of our reads of title memory that touched a page of
-/// [`CARD_OWNED`], by the place in our code that read.
+/// Pages our code read from title memory after the card's bytes were left on
+/// the card: [`skip_back`] puts them back from then on.
+static NEEDED: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
+
+/// Pages [`note_read`] moved to [`NEEDED`] since the last line.
+static LEARNED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The copy reading is the one the card's bytes stayed in
+    /// ([`own_read`]).
+    static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, whose reads of title memory fill the copy that holds the card's
+/// bytes and keep them (only the dwords the title changed are taken).
+pub(crate) fn own_read<R>(f: impl FnOnce() -> R) -> R {
+    OWN.set(true);
+    let r = f();
+    OWN.set(false);
+    r
+}
+
+/// Whether a page of `[at, at + len)` holds bytes the card wrote and that
+/// were left on it ([`skip_back`]).
+pub(crate) fn any_owned(at: usize, len: usize) -> bool {
+    skip_on() && OWNED.read().unwrap_or_else(|e| e.into_inner()).range(at >> 12..(at + len.max(1)).div_ceil(4096)).next().is_some()
+}
+
+/// Diagnostics: bytes of our reads of title memory that touched a page left
+/// on the card, by the place in our code that read.
 #[cfg(feature = "diagnostics")]
 static STALE_READS: std::sync::Mutex<Option<std::collections::HashMap<&'static std::panic::Location<'static>, (u64, u64)>>> =
     std::sync::Mutex::new(None);
 
-/// [`skip_back`] left `[at, at + len)` on the card.
-pub(crate) fn card_owned(at: usize, len: usize) {
-    #[cfg(feature = "diagnostics")]
+/// Our code at `place` read `[at, at + len)` of title memory.
+pub(crate) fn note_read(at: usize, len: usize, place: &'static std::panic::Location<'static>) {
+    if !skip_on() || OWN.get() {
+        return;
+    }
+    let pages = at >> 12..(at + len.max(1)).div_ceil(4096);
+    let hit: Vec<usize> = {
+        let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
+        match owned.range(pages.clone()).next() {
+            None => return,
+            Some(_) => owned.range(pages).copied().collect(),
+        }
+    };
     {
-        let mut owned = CARD_OWNED.lock().unwrap_or_else(|e| e.into_inner());
-        let owned = owned.get_or_insert_with(Default::default);
-        for page in at >> 12..(at + len.max(1)).div_ceil(4096) {
-            owned.insert(page);
+        let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+        let mut needed = NEEDED.write().unwrap_or_else(|e| e.into_inner());
+        for p in &hit {
+            owned.remove(p);
+            if needed.insert(*p) {
+                LEARNED.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (at, len);
-}
-
-/// Diagnostics: our code at `place` read `[at, at + len)` of title memory.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn note_read(at: usize, len: usize, place: &'static std::panic::Location<'static>) {
-    let stale = {
-        let owned = CARD_OWNED.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(owned) = owned.as_ref().filter(|o| !o.is_empty()) else {
-            return;
-        };
-        (at >> 12..(at + len.max(1)).div_ceil(4096)).any(|p| owned.contains(&p))
-    };
-    if stale {
+    #[cfg(feature = "diagnostics")]
+    {
         let mut reads = STALE_READS.lock().unwrap_or_else(|e| e.into_inner());
         let e = reads.get_or_insert_with(Default::default).entry(place).or_default();
         e.0 += 1;
         e.1 += len as u64;
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = place;
 }
 
 /// Whether `VICTORY_SKIP_WC_BACK=1` ([`skip_back`]).
@@ -191,7 +231,13 @@ pub(crate) fn put_back_text(frames: f64) -> String {
     }
     let skipped = SKIPPED.swap(0, Ordering::Relaxed);
     if skipped > 0 {
-        parts.push(format!("{:.0} pieces left on the card (VICTORY_SKIP_WC_BACK)", skipped as f64 / frames.max(1.0)));
+        parts.push(format!(
+            "{:.0} pieces left on the card (VICTORY_SKIP_WC_BACK), {} pages on it, {} put back as ours read them ({} new)",
+            skipped as f64 / frames.max(1.0),
+            OWNED.read().unwrap_or_else(|e| e.into_inner()).len(),
+            NEEDED.read().unwrap_or_else(|e| e.into_inner()).len(),
+            LEARNED.swap(0, Ordering::Relaxed)
+        ));
     }
     parts.join(", ")
 }

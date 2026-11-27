@@ -4391,7 +4391,7 @@ impl Shadow {
         let Some(card) = self
             .card
             .as_ref()
-            .filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed() || crate::declared::skip_on())
+            .filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed() || crate::declared::any_owned(from, to - from))
         else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
@@ -4407,7 +4407,7 @@ impl Shadow {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                crate::declared::own_read(|| crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false));
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
@@ -4438,14 +4438,16 @@ impl Shadow {
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     ///
     /// With `VICTORY_SKIP_WC_BACK` a copy in the card's memory takes only the
-    /// dwords that differ from its CPU's side ([`Shadow::take`]): bytes the
-    /// card wrote and that were left on it are alike, stale, on both sides,
+    /// dwords that differ from its CPU's side ([`Shadow::take`]) where the
+    /// card's bytes were left on it: they are alike, stale, on both sides,
     /// and a whole copy would put them over the card's.
     fn copy(&self, from: usize, to: usize) -> usize {
         if self.card.is_some() && crate::declared::skip_on() {
             let (start, end) = (self.start as usize, (self.start + self.len) as usize);
             let (from, to) = (from.max(start), to.min(end));
-            return if from < to { self.take(from, to, true) } else { 0 };
+            if from < to && crate::declared::any_owned(from, to - from) {
+                return self.take(from, to, true);
+            }
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
