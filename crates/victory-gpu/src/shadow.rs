@@ -206,6 +206,20 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     }
 }
 
+/// The default least size in KiB of a copy on the card, where it is under
+/// 1 MiB (what [`default_card_limits_mb`] can say): 128 on budgets under
+/// 10 GiB. On the RTX 4060 Laptop the copies of 128 KiB to 1 MiB are some
+/// hundred (40 MB), and shaders use them so often across the bus that with
+/// them on the card the card's time went from about 150 to 60 ms a frame and
+/// the frame from about 200 to 143 ms (run 14: 195 copies, 624 MB, 6,359 MB
+/// in use of 7,191). Not 64 KiB: that adds some 3,600 copies of 64-128 KiB
+/// (13 MB), each sent up, compared and fetched on its own, and the CPU's
+/// part of the frame tripled (run 11).
+fn default_card_min_kb(local_vram_budget: Option<u64>) -> Option<u64> {
+    let budget_mb = local_vram_budget? >> 20;
+    (budget_mb < 10 * 1024).then_some(128)
+}
+
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
 /// optional explicit MiB overrides from `VICTORY_CARD_BUFFERS_MIN_MB` /
 /// `VICTORY_CARD_BUFFERS_MB`.
@@ -225,8 +239,8 @@ fn resolve_card_limits(
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults scale with the adapter's local VRAM budget (1 MiB / 768 MiB under
-/// 10 GiB, 16 MiB / 512 MiB on 10-12 GiB budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
+/// Defaults scale with the adapter's local VRAM budget (128 KiB / 768 MiB under
+/// 10 GiB, [`default_card_min_kb`], 16 MiB / 512 MiB on 10-12 GiB budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
 /// on `>= 20 GiB` budgets), and explicit env vars always override.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -245,6 +259,10 @@ fn card_limits() -> (u64, u64) {
         // them crosses the bus.
         if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
             && kib > 0
+        {
+            min_bytes = kib << 10;
+        } else if env_mb("VICTORY_CARD_BUFFERS_MIN_MB").is_none()
+            && let Some(kib) = default_card_min_kb(vram_budget)
         {
             min_bytes = kib << 10;
         }
@@ -405,13 +423,63 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
+thread_local! {
+    /// Set while [`find_written`] looks a copy up: the ask is a view shaders
+    /// write through.
+    static WRITTEN_ASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The least size in bytes of a title buffer whose copy goes to the card's
+/// memory when the first ask for it is a view shaders write through
+/// (`VICTORY_CARD_WRITTEN_MIN_KB`; 0 none below [`card_limits`]' own least
+/// size). The default is 64 on cards whose budget is under 10 GiB (all of
+/// them: copies are 64 KiB at least), else 0: on the RTX 4060 Laptop it put
+/// some 130 copies more on the card and took the frame's median from 141 to
+/// 125 ms, the card's time in the timeline from 78 to 67 ms a frame
+/// (runs 18 and 20, 250-360 s; 6,751 MB in use of 7,191).
+///
+/// Shaders that count into small buffers with atomics do so across the bus
+/// when the copy is in the PC's memory, one transaction a lane: the ray
+/// binning of the screen probes (cb6adcc6da2613ff, 14,720 groups of 32, two
+/// atomic adds a lane into a byte-address buffer) took 18 ms of a 142 ms
+/// card frame on an RTX 4060 Laptop (run 17). Putting every small copy on the
+/// card costs the CPU too much (run 11: some 3,600 copies of 64-128 KiB), so
+/// only the ones a write view asks for first.
+fn card_written_least() -> u64 {
+    static LEAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let default = || {
+            let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+            default_card_min_kb(budget).map_or(0, |_| 64)
+        };
+        std::env::var("VICTORY_CARD_WRITTEN_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(default) << 10
+    })
+}
+
+/// Whether the copy being made now goes to the card for being written
+/// ([`card_written_least`]).
+fn written_on_card(size: u64) -> bool {
+    let least = card_written_least();
+    least > 0 && size >= least && WRITTEN_ASK.with(std::cell::Cell::get)
+}
+
+/// [`find`] for a view shaders write through (an unordered access view):
+/// a copy made by this ask may go to the card's memory though it is small
+/// ([`card_written_least`]).
+pub(crate) fn find_written(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let was = WRITTEN_ASK.with(|w| w.replace(true));
+    let found = find(address, len);
+    WRITTEN_ASK.with(|w| w.set(was));
+    found
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    if (size < least && !written_on_card(size)) || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -5270,7 +5338,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
+        let big = cards() && (size >= card_limits().0 || card_all() || written_on_card(size));
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -5854,7 +5922,7 @@ mod exact_pool_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
+        WINDOW, cover, default_card_limits_mb, default_card_min_kb, grid, holder, longest_tail, resolve_card_limits,
         tail_of, window_of, window_victims,
     };
 
@@ -5888,6 +5956,9 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(7191 << 20)), (1, 768));
         assert_eq!(default_card_limits_mb(Some(8 * GIB)), (1, 768));
         assert_eq!(default_card_limits_mb(Some(10 * GIB)), (16, 512));
+        assert_eq!(default_card_min_kb(Some(7191 << 20)), Some(128));
+        assert_eq!(default_card_min_kb(Some(10 * GIB)), None);
+        assert_eq!(default_card_min_kb(None), None);
         assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
 
