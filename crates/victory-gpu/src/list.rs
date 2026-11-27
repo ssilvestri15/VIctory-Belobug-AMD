@@ -2140,6 +2140,46 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
+/// Diagnostics: `VICTORY_BARRIER_DUMP=<n>` logs `n` calls, one in 5,000,
+/// with their barrier groups as the title gives them, each group as its first
+/// 16 bytes and its first barriers' first 64 (the layout is D3D12's
+/// `D3D12_BARRIER_GROUP`: type and count, then a pointer to the barriers), to
+/// see which of them order shader writes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn dump_barrier_groups(count: u32, groups: *const u8) {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_BARRIER_DUMP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if most == 0 || groups.is_null() || count == 0 || count > 64 {
+        return;
+    }
+    // One call in 5,000, so that the world's are among them, not only the menus'.
+    let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !n.is_multiple_of(5000) || n / 5000 >= most {
+        return;
+    }
+    let hex = |p: *const u8, len: usize| -> String {
+        // SAFETY: the title's own barrier arrays, alive for the call.
+        let bytes = unsafe { std::slice::from_raw_parts(p, len) };
+        bytes.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")
+    };
+    let mut text = String::new();
+    for g in 0..count as usize {
+        // SAFETY: as above, `count` groups of 16 bytes.
+        let group = unsafe { groups.add(g * 16) };
+        // SAFETY: as above.
+        let (kind, num, ptr) = unsafe {
+            (group.cast::<u32>().read_unaligned(), group.add(4).cast::<u32>().read_unaligned(), group.add(8).cast::<*const u8>().read_unaligned())
+        };
+        text.push_str(&format!(" | group {g}: type {kind} count {num} [{}]", hex(group, 16)));
+        if !ptr.is_null() && num > 0 && num < 4096 && kind < 3 {
+            // No barrier is under 16 bytes, so this stays inside the array.
+            text.push_str(&format!(" first [{}]", hex(ptr, (num as usize * 16).min(64))));
+        }
+    }
+    tracing::info!("barrier groups {n}: {count} groups{text}");
+}
+
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
