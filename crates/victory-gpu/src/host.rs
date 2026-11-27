@@ -5331,6 +5331,7 @@ impl Host {
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 if lo < hi && crate::declared::skip_back(r.shadow.start_address() + lo) {
+                    crate::declared::card_owned(r.shadow.start_address() + lo, hi - lo);
                     continue;
                 }
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
@@ -6144,6 +6145,7 @@ impl Host {
                         crate::copystat::command_took(&op, ms);
                         noted += ms;
                     }
+                    crate::copystat::list_queue_took(std::ptr::from_ref(runs[run]) as usize, (noted * 1e3) as u64);
                 }
                 crate::copystat::list_took(_kind, wall, (noted * 1e3) as u64);
             }
@@ -8880,7 +8882,10 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    #[cfg(feature = "diagnostics")]
+    crate::declared::note_read(src as usize, len, std::panic::Location::caller());
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {

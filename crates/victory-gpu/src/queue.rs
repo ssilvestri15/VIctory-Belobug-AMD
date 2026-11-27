@@ -576,6 +576,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        #[cfg(feature = "diagnostics")]
+        if !this.is_null() {
+            for &list in lists {
+                if let Some(h) = crate::list::host_list(list) {
+                    crate::copystat::list_queue(std::ptr::from_ref(h) as usize, queue(this).kind);
+                }
+            }
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;

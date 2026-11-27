@@ -4388,7 +4388,11 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let Some(card) = self
+            .card
+            .as_ref()
+            .filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed() || crate::declared::skip_on())
+        else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -4432,7 +4436,17 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    ///
+    /// With `VICTORY_SKIP_WC_BACK` a copy in the card's memory takes only the
+    /// dwords that differ from its CPU's side ([`Shadow::take`]): bytes the
+    /// card wrote and that were left on it are alike, stale, on both sides,
+    /// and a whole copy would put them over the card's.
     fn copy(&self, from: usize, to: usize) -> usize {
+        if self.card.is_some() && crate::declared::skip_on() {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let (from, to) = (from.max(start), to.min(end));
+            return if from < to { self.take(from, to, true) } else { 0 };
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).

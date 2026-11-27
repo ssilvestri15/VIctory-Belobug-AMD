@@ -586,6 +586,7 @@ unsafe fn piece_at(
     // (`VICTORY_SKIP_WC_BACK`: memory the title only writes keeps the card's
     // bytes on the card; title memory and `held` both stay as they were.)
     if crate::declared::skip_back(title) {
+        crate::declared::card_owned(title, end);
         return 0;
     }
     // From here until the piece is put the runtime changes no mapping: our

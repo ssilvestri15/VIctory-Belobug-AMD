@@ -103,13 +103,60 @@ static UNDECLARED: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>
 /// For it to hold, the card's side has to be what other copies of those
 /// bytes are made from.
 pub(crate) fn skip_back(at: usize) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WC_BACK").is_some_and(|v| v == "1"));
-    if !on || class_of(at) != 0 {
+    if !skip_on() || class_of(at) != 0 {
         return false;
     }
     SKIPPED.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// Diagnostics: the 4 KiB pages of title memory whose bytes the card wrote
+/// and [`skip_back`] left on the card (never forgotten: an upper bound).
+#[cfg(feature = "diagnostics")]
+static CARD_OWNED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+
+/// Diagnostics: bytes of our reads of title memory that touched a page of
+/// [`CARD_OWNED`], by the place in our code that read.
+#[cfg(feature = "diagnostics")]
+static STALE_READS: std::sync::Mutex<Option<std::collections::HashMap<&'static std::panic::Location<'static>, (u64, u64)>>> =
+    std::sync::Mutex::new(None);
+
+/// [`skip_back`] left `[at, at + len)` on the card.
+pub(crate) fn card_owned(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut owned = CARD_OWNED.lock().unwrap_or_else(|e| e.into_inner());
+        let owned = owned.get_or_insert_with(Default::default);
+        for page in at >> 12..(at + len.max(1)).div_ceil(4096) {
+            owned.insert(page);
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (at, len);
+}
+
+/// Diagnostics: our code at `place` read `[at, at + len)` of title memory.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_read(at: usize, len: usize, place: &'static std::panic::Location<'static>) {
+    let stale = {
+        let owned = CARD_OWNED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(owned) = owned.as_ref().filter(|o| !o.is_empty()) else {
+            return;
+        };
+        (at >> 12..(at + len.max(1)).div_ceil(4096)).any(|p| owned.contains(&p))
+    };
+    if stale {
+        let mut reads = STALE_READS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = reads.get_or_insert_with(Default::default).entry(place).or_default();
+        e.0 += 1;
+        e.1 += len as u64;
+    }
+}
+
+/// Whether `VICTORY_SKIP_WC_BACK=1` ([`skip_back`]).
+pub(crate) fn skip_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WC_BACK").is_some_and(|v| v == "1"))
 }
 
 /// Pieces [`skip_back`] left on the card since the last line.
@@ -131,6 +178,16 @@ pub(crate) fn put_back_text(frames: f64) -> String {
         let text: Vec<String> =
             zones.iter().take(5).map(|(z, b)| format!("{:#x}: {:.1} MB", z << 24, *b as f64 / 1e6 / frames.max(1.0))).collect();
         parts.push(format!("not declared by zone [{}]", text.join(", ")));
+    }
+    if let Some(reads) = STALE_READS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut reads: Vec<_> = reads.into_iter().collect();
+        reads.sort_by_key(|r| std::cmp::Reverse(r.1.1));
+        let text: Vec<String> = reads
+            .iter()
+            .take(8)
+            .map(|(p, (n, b))| format!("{}:{} {:.0}x {:.2} MB", p.file().rsplit(['/', '\\']).next().unwrap_or(""), p.line(), *n as f64 / frames.max(1.0), *b as f64 / 1e6 / frames.max(1.0)))
+            .collect();
+        parts.push(format!("our reads of pages left on the card, per frame [{}]", text.join(", ")));
     }
     let skipped = SKIPPED.swap(0, Ordering::Relaxed);
     if skipped > 0 {
