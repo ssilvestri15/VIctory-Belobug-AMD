@@ -125,10 +125,26 @@ pub(crate) fn caught(info: *mut EXCEPTION_POINTERS) -> Option<i32> {
     }
     let hit = (c.Dr6 & 0xf).trailing_zeros() as usize;
     c.Dr6 = 0;
-    if TOLD.fetch_add(1, Ordering::Relaxed) < 200 {
+    static PER: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+    let _ = TOLD.fetch_add(1, Ordering::Relaxed);
+    if PER[hit.min(3)].fetch_add(1, Ordering::Relaxed) < 20 {
         let at = WATCHED.lock().ok().and_then(|w| w.get(hit).copied()).unwrap_or(0);
         // SAFETY: the faulting thread's stack, readable at its top.
         let ret = unsafe { (c.Rsp as *const u64).read_unaligned() };
+        // The whole stack, through the exception dispatcher: the frames of
+        // ours, raw (symbolized afterwards).
+        let mut frames = [std::ptr::null_mut(); 32];
+        // SAFETY: a buffer of 32 frame slots.
+        let n = unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, 32, frames.as_mut_ptr(), std::ptr::null_mut())
+        } as usize;
+        let ours: Vec<String> = frames[..n]
+            .iter()
+            .map(|&f| crate::declared::module_name(f as usize))
+            .filter(|m| m.starts_with("victory.exe"))
+            .take(12)
+            .collect();
+        tracing::info!(at = format_args!("{at:#x}"), "hardware write watch stack: {}", ours.join(" < "));
         tracing::info!(
             at = format_args!("{at:#x}"),
             "hardware write watch: written by the instruction before {} (top of stack {})",
