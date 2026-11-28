@@ -22,9 +22,14 @@ param(
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     # VICTORY_CARD_STEPS off: done on the card, the fills of descriptor tables' constant buffers gave the
-    # skin and face shaders stale values (runs 93-103: faces black for seconds with 1 or 2, right with 0;
-    # about 9 ms a frame dearer). The title's own steps are left to the CPU until that is found.
+    # skin and face shaders stale values (runs 93-103: faces black for seconds with 1 or 2, mostly right with
+    # 0). It is dear: at the prison window 131 ms a frame against 85 with 2 (runs 122, 124). For speed over
+    # faces: -More @{VICTORY_CARD_STEPS='2'}.
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '0'
+    # A constant buffer's fill does not wait for flights whose declared shader writes cover it if no shader
+    # write landed in its page in the last 600 frames (runs 117-119: the waits for such fills 63 -> 41 ms a
+    # frame, the cafeteria ~111 -> ~91 ms, faces as before; 1 took the waits away but cost more than it gave).
+    VICTORY_FILL_TITLE = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
 }

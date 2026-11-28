@@ -3366,6 +3366,18 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // `VICTORY_PLACE_DECLARE=1`: declared all the same, so that a
+            // step of a later submission on the CPU that reads these bytes
+            // (a constant buffer's fill) waits for the flight with the
+            // relay's second stage, as for any copy (the skinning passes
+            // write the title's 174 MB heap in place; the fills read it
+            // before they landed: faces blank). Nothing else is done for
+            // it: `writing` keeps no snapshot of memory in place.
+            static DECLARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DECLARE.get_or_init(|| std::env::var_os("VICTORY_PLACE_DECLARE").is_some_and(|v| v == "1")) {
+                let len = len.min(self.left(address));
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);

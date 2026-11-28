@@ -2720,6 +2720,15 @@ pub(crate) fn relay() -> bool {
     *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
 }
 
+/// With the relay's second stage: whether [`late_most`] lists in the air
+/// settle them all, as the first stage does (`VICTORY_RELAY_MOST_SETTLES=1`),
+/// instead of waiting until there are fewer. The title's CPU then finds
+/// every flight's copy-back in its memory from time to time.
+fn most_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_MOST_SETTLES").is_some_and(|v| v == "1"))
+}
+
 /// The relay's second stage (`VICTORY_RELAY=2`): a submission that reads
 /// title memory a flight's shaders may write (a title buffer copy, a fill
 /// of upload memory, a texture) waits only until the flights that declared
@@ -5555,7 +5564,7 @@ impl Host {
             self.settle(&mut submitted, WHY_WRITES);
         } else if sizes {
             self.settle(&mut submitted, WHY_READ);
-        } else if most && relay_exact() {
+        } else if most && relay_exact() && !most_settles() {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else if most {
