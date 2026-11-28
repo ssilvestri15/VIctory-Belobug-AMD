@@ -594,6 +594,17 @@ fn window_mapped_most() -> u64 {
     })
 }
 
+/// The share of the card's budget, in hundredths, that windows outside
+/// buffers may fill the card up to (`VICTORY_WINDOWS_ROOM_PERCENT`; 80 by
+/// default, as title buffers). The texture queue stops at 90 and counts
+/// what windows take, so above 80 the textures' share shrinks.
+fn window_room_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_ROOM_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|p| (10..=97).contains(p)).unwrap_or(80)
+    })
+}
+
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -606,7 +617,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_room_percent()
     {
         return None;
     }
@@ -642,7 +653,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_room_percent()
     {
         return None;
     }
@@ -5798,7 +5809,14 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
+    // (At most once every `SWEEP_EVERY` askings: most copies are in use, and
+    // a look over thousands of them under the lock at each copy made had the
+    // eight threads that record lists wait on each other, a quarter of their
+    // time (run 56: ~370 made of ~2,500 asked a frame, ~4,000 kept).)
+    const SWEEP_EVERY: u64 = 1024;
+    static SWEPT: AtomicU64 = AtomicU64::new(0);
+    if map.len() >= MANY && now >= SWEPT.load(Ordering::Relaxed) + SWEEP_EVERY {
+        SWEPT.store(now, Ordering::Relaxed);
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately. With the pool their
         // buffers are kept for the next copies (`VICTORY_EXACT_POOL`).
