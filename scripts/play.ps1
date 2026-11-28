@@ -27,9 +27,10 @@ $settings = @{
     # faces: -More @{VICTORY_CARD_STEPS='2'}.
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '0'
     # A constant buffer's fill does not wait for flights whose declared shader writes cover it if no shader
-    # write landed in its page in the last 600 frames (runs 117-119: the waits for such fills 63 -> 41 ms a
-    # frame, the cafeteria ~111 -> ~91 ms, faces as before; 1 took the waits away but cost more than it gave).
-    VICTORY_FILL_TITLE = '2'
+    # write landed in its 256-byte parts in the last 600 frames (3; 2 asks the same of its page, 1 also
+    # skips bytes the title rewrote). At the prison window 131 ms a frame with 2 (run 122), 109 and 88 with
+    # 3 (runs 131-132), against 85 with card steps on; Lucia's face right in run 132, as with 2.
+    VICTORY_FILL_TITLE = '3'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
 }
