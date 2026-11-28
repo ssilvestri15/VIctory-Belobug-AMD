@@ -33,6 +33,12 @@ if ($Safe) {
     $settings.VICTORY_SYNC_IN_PLACE = '1'; $settings.VICTORY_SYNC_FINE = '1'; $settings.VICTORY_SPANS_QUICK = '1'
     $settings.VICTORY_TEXTURE_POOL = '1'; $settings.VICTORY_RIPE_BLOCKS = '0'; $settings.VICTORY_TEXTURE_STAGE_MS = '16'
     $settings.VICTORY_POOL_SMALL = '0'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    # Windows outside buffers in card memory while the card is under 88% of its budget (runs 58-59: ~5 ms).
+    $settings.VICTORY_WINDOWS_BAR_MB = '1024'; $settings.VICTORY_WINDOWS_ROOM_PERCENT = '88'
+    # The title's own upscaler, as on Series X: on Series S it picks AMD FSR 4, a network in fp8 that
+    # costs this card some 12 ms a frame (run 61) and brings a 20 MB buffer up and back every frame
+    # (run 64: ~78 ms a frame instead of ~92, the picture alike). -Fsr4K keeps FidelityFX.
+    if (-not $Fsr4K) { $settings.VICTORY_UPSCALER = '6' }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
