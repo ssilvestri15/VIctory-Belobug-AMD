@@ -3077,12 +3077,18 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_FILL_TITLE").ok().as_deref() {
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") => 3,
         _ => 0,
     });
     #[cfg(feature = "diagnostics")]
     let mode = crate::ab::pick("VICTORY_FILL_TITLE").map_or(mode, |on| if on { 2 } else { 0 });
     if mode == 0 || len > SMALL {
         return false;
+    }
+    // 3: by the 256-byte parts shaders' writes landed in, not by page (a few
+    // hundred bytes of constants in a page shaders write elsewhere).
+    if mode == 3 {
+        return !crate::watch::landed_lately_fine(src, len);
     }
     !crate::watch::landed_lately(src, len, 600) || mode == 1 && crate::watch::written_since_taken(src, len)
 }

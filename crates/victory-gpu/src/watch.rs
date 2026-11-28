@@ -2536,6 +2536,89 @@ impl Landed {
 
 static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
 
+/// [`LANDED`] finer: for each 4 KiB page, the frame of its last landing
+/// (low 32 bits, as [`Landed::stamp`]) and which of its sixteen 256-byte
+/// parts were written in landings since a window began (bits 32-47): a
+/// landing on a page noted more than [`FINE_WINDOW`] frames before starts
+/// the parts again. For constant buffers' fills (`VICTORY_FILL_TITLE=3`):
+/// a few hundred bytes in a page shaders write elsewhere.
+struct LandedFine([std::sync::atomic::AtomicPtr<[std::sync::atomic::AtomicU64; Landed::PAGES]>; Landed::PIECES]);
+
+/// Frames a page's parts are kept after its last landing.
+const FINE_WINDOW: u64 = 600;
+
+static LANDED_FINE: LandedFine = LandedFine([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
+
+/// The 256-byte parts of page `page` that `[at, end)` holds, as bits.
+fn fine_bits(page: usize, at: usize, end: usize) -> u64 {
+    let (from, to) = (at.max(page * 4096) - page * 4096, end.min(page * 4096 + 4096) - page * 4096);
+    let (a, b) = (from / 256, (to - 1) / 256);
+    ((1u64 << (b + 1)) - 1) & !((1u64 << a) - 1)
+}
+
+impl LandedFine {
+    fn slot(&self, page: usize, make: bool) -> Option<&std::sync::atomic::AtomicU64> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let place = self.0.get(page / Landed::PAGES)?;
+        let mut piece = place.load(Acquire);
+        if piece.is_null() {
+            if !make {
+                return None;
+            }
+            let made = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Landed::PAGES]));
+            piece = match place.compare_exchange(std::ptr::null_mut(), made, AcqRel, Acquire) {
+                Ok(_) => made,
+                Err(there) => {
+                    // SAFETY: made just now, and another thread's is there.
+                    drop(unsafe { Box::from_raw(made) });
+                    there
+                }
+            };
+        }
+        // SAFETY: a piece, which is never freed.
+        Some(unsafe { &(&*piece)[page % Landed::PAGES] })
+    }
+
+    /// The parts of each page of `[at, at + len)` landed in `frame`
+    /// (`whole`: every part of those pages).
+    fn note(&self, at: usize, len: usize, frame: u64, whole: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let end = at + len.max(1);
+        let stamp = u64::from(Landed::stamp(frame));
+        for page in at / 4096..=(end - 1) / 4096 {
+            let Some(slot) = self.slot(page, true) else { continue };
+            let bits = if whole { 0xffff } else { fine_bits(page, at, end) };
+            let old = slot.load(Relaxed);
+            let old_stamp = old & 0xffff_ffff;
+            let fresh = old_stamp == 0 || (stamp.wrapping_sub(old_stamp) & 0x7fff_ffff) > FINE_WINDOW;
+            let mask = if fresh { bits } else { (old >> 32) & 0xffff | bits };
+            slot.store(stamp | mask << 32, Relaxed);
+        }
+    }
+
+    /// Whether shaders' writes landed in a 256-byte part of `[at, at + len)`
+    /// in the last [`FINE_WINDOW`] frames.
+    fn lately(&self, at: usize, len: usize, now: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let end = at + len.max(1);
+        let stamp_now = u64::from(Landed::stamp(now));
+        (at / 4096..=(end - 1) / 4096).any(|page| {
+            let Some(slot) = self.slot(page, false) else { return false };
+            let v = slot.load(Relaxed);
+            let stamp = v & 0xffff_ffff;
+            if stamp == 0 || (stamp_now.wrapping_sub(stamp) & 0x7fff_ffff) > FINE_WINDOW {
+                return false;
+            }
+            (v >> 32) & fine_bits(page, at, end) != 0
+        })
+    }
+}
+
+/// [`landed_lately`] by 256-byte parts, over the last 600 frames.
+pub(crate) fn landed_lately_fine(at: usize, len: usize) -> bool {
+    LANDED_FINE.lately(at, len, crate::frame::current())
+}
+
 /// A page's number, spread.
 #[derive(Default)]
 struct PageHash(u64);
@@ -2563,11 +2646,16 @@ pub(crate) fn landing(at: usize, len: usize) {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
         (first..=last).for_each(|page| LANDED.note(page, frame));
+        LANDED_FINE.note(at, len, frame, false);
         for (block, others) in elsewhere(at, len) {
             let block = block / KERNEL_PAGE;
             let here = first.max(block)..=last.min(block + BLOCK / KERNEL_PAGE - 1);
             for other in others {
-                here.clone().for_each(|page| LANDED.note(page - block + other / KERNEL_PAGE, frame));
+                here.clone().for_each(|page| {
+                    let other_page = page - block + other / KERNEL_PAGE;
+                    LANDED.note(other_page, frame);
+                    LANDED_FINE.note(other_page * KERNEL_PAGE, KERNEL_PAGE, frame, true);
+                });
             }
         }
     }
@@ -2603,10 +2691,17 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         for &page in pages {
             LANDED.note(page, frame);
         }
+        for &(at, len) in spans {
+            LANDED_FINE.note(at, len, frame, false);
+        }
         for (block, others) in &elsewhere {
             let first = block / KERNEL_PAGE;
             for &page in pages.iter().filter(|&&page| (first..first + BLOCK / KERNEL_PAGE).contains(&page)) {
-                others.iter().for_each(|other| LANDED.note(page - first + other / KERNEL_PAGE, frame));
+                others.iter().for_each(|other| {
+                    let other_page = page - first + other / KERNEL_PAGE;
+                    LANDED.note(other_page, frame);
+                    LANDED_FINE.note(other_page * KERNEL_PAGE, KERNEL_PAGE, frame, true);
+                });
             }
         }
     }
