@@ -6,12 +6,14 @@
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -Console      series-x or series-s (the Series S profile: 1080p output, less video memory)
+# -FrameGen     NVIDIA DLSS Frame Generation, 2x (with DLSS; RTX 40 and later): video memory is kept for it
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
+    [switch]$FrameGen,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [ValidateSet('series-x', 'series-s')][string]$Console,
@@ -45,6 +47,12 @@ if ($Safe) {
     if (-not $Fsr4K -and $sl -and (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_UPSCALER = '7'; $settings.VICTORY_STREAMLINE_PRESENT = '1'
         $settings.VICTORY_STREAMLINE_DIR = $sl
+        # Frame generation takes some hundreds of MB of the card: textures and windows leave it room
+        # (run 69 without: 7.2 GB of a 7.19 GB budget, DLSS refused for want of memory).
+        if ($FrameGen) {
+            $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '2'
+            $settings.VICTORY_TEXTURE_ROOM_PERCENT = '80'; $settings.VICTORY_WINDOWS_ROOM_PERCENT = '75'
+        }
     } elseif (-not $Fsr4K) { $settings.VICTORY_UPSCALER = '6' }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
