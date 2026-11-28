@@ -877,6 +877,8 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        #[cfg(feature = "diagnostics")]
+        crate::declared::note_copy("buffer", to as usize, len);
         buffer_copy(this, list, to, from, len as usize);
     }
     #[cfg(not(windows))]
@@ -904,6 +906,8 @@ fn unlike(dst: This, src: This) -> bool {
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    #[cfg(feature = "diagnostics")]
+    crate::declared::note_copy("resource", 0, 0);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -994,6 +998,8 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    #[cfg(feature = "diagnostics")]
+    crate::declared::note_copy("texture region", 0, 0);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};

@@ -1269,6 +1269,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::declared::note_copy("dstorage read", request.destination as usize, u64::from(request.destination_size));
     let note = Note::enqueued(&request);
     queue(this, Command::Read(Read { request, note }));
 }

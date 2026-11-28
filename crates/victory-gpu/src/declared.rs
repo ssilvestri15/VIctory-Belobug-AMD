@@ -464,9 +464,32 @@ static WRITERS: std::sync::Mutex<Option<std::collections::HashMap<usize, [u64; 6
 /// was guarded.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn note_writer(rip: usize, at: usize) {
+    // Writers of the constant buffers the title writes after its submit:
+    // each instruction once, with the title's callers.
+    if crate::host::late_cb(at) {
+        static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&rip) && seen.len() < 64 {
+            seen.push(rip);
+            let callers: Vec<String> =
+                title_callers().map(|c| c.iter().filter(|&&r| r != 0).map(|&r| module_of(r)).collect()).unwrap_or_default();
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                "a late constant buffer written by {} (called from {})",
+                module_of(rip),
+                callers.join(" < ")
+            );
+        }
+    }
     let class = class_of(at);
     let mut w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     w.get_or_insert_with(Default::default).entry(rip).or_default()[class] += 1;
+}
+
+/// [`module_of`] for other modules.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn module_name(address: usize) -> String {
+    module_of(address)
 }
 
 /// The module `address` lies in (its file's name, short) and where in it.
@@ -489,6 +512,101 @@ fn module_of(address: usize) -> String {
         let file = file.strip_prefix("victory-image-").map_or(file, |h| &h[..h.len().min(8)]);
         format!("{file}+{:#x}", address - module as usize)
     }
+}
+
+/// The title's command-list copies (`VICTORY_COPIERS=1`, one in 16 taken):
+/// by the title's code that recorded them, count, bytes, and of them those
+/// whose destination lies in views of physical pages (streamed memory,
+/// where placed textures are).
+#[cfg(feature = "diagnostics")]
+static COPIERS: std::sync::Mutex<Option<std::collections::HashMap<([usize; 4], &'static str), [u64; 4]>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether [`note_copy`] counts (`VICTORY_COPIERS=1`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn copiers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPIERS").is_some_and(|v| v == "1"))
+}
+
+/// The first four return addresses in the title's own image on this
+/// thread's stack, innermost first (0 past the last).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn title_callers() -> Option<[usize; 4]> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    static OURS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: the module of this process's executable.
+    let ours = *OURS.get_or_init(|| unsafe { GetModuleHandleW(std::ptr::null()) } as usize);
+    let mut frames = [std::ptr::null_mut(); 24];
+    // SAFETY: a buffer of 24 frame slots.
+    let n = unsafe { RtlCaptureStackBackTrace(1, 24, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+        let all: Vec<String> = frames[..n].iter().map(|&f| module_of(f as usize)).collect();
+        tracing::info!(frames = n, "title_caller's stack: {}", all.join(" < "));
+    }
+    let mut out = [0usize; 4];
+    let mut k = 0;
+    for f in frames[..n].iter().map(|&f| f as usize).filter(|&f| {
+        let name = module_of(f);
+        !name.starts_with("victory.exe") && !name.starts_with("0x") && name.len() > 0 && f != ours && {
+            let l = name.to_ascii_lowercase();
+            !l.starts_with("ntdll") && !l.starts_with("kernel") && !l.starts_with("d3d12") && !l.starts_with("ucrtbase")
+        }
+    }) {
+        out[k] = f;
+        k += 1;
+        if k == 4 {
+            break;
+        }
+    }
+    (k > 0).then_some(out)
+}
+
+/// Diagnostics: a command-list copy of `kind` of `len` bytes into title
+/// memory at `dst` (0: a host texture) was recorded.
+#[cfg(feature = "diagnostics")]
+pub fn note_copy(kind: &'static str, dst: usize, len: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: AtomicU64 = AtomicU64::new(0);
+    // (A tally of every kind, one in 16 of them taken.)
+    if !copiers_on() || N.fetch_add(1, Relaxed) % 16 != 0 {
+        return;
+    }
+    let caller = title_callers().unwrap_or([0; 4]);
+    let streamed = dst != 0 && crate::inplace::shown_bytes(dst, (len as usize).max(1)).is_some_and(|b| b > 0);
+    let mut c = COPIERS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = c.get_or_insert_with(Default::default).entry((caller, kind)).or_default();
+    e[0] += 1;
+    e[1] += len;
+    if streamed {
+        e[2] += 1;
+        e[3] += len;
+    }
+}
+
+/// The line's text of [`COPIERS`]: the 30 callers with the most bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn copiers_text() -> Option<String> {
+    let c = COPIERS.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let mut c: Vec<_> = c.into_iter().collect();
+    c.sort_by_key(|(_, e)| std::cmp::Reverse(e[1]));
+    let text: Vec<String> = c
+        .iter()
+        .take(30)
+        .map(|((rip, kind), e)| {
+            format!(
+                "{} {kind} x{} {:.1} MB (into streamed memory x{} {:.1} MB)",
+                rip.iter().filter(|&&r| r != 0).map(|&r| module_of(r)).collect::<Vec<_>>().join("<"),
+                e[0] * 16,
+                (e[1] * 16) as f64 / 1048576.0,
+                e[2] * 16,
+                (e[3] * 16) as f64 / 1048576.0
+            )
+        })
+        .collect();
+    Some(format!("the title's copies (VICTORY_COPIERS, since the last line, x16 sampled): {}", text.join("; ")))
 }
 
 /// The line's text of the title's writers of guarded memory: the 40 that

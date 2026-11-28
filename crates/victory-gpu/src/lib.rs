@@ -110,6 +110,8 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod watch;
+#[cfg(feature = "diagnostics")]
+mod hwwatch;
 #[cfg(windows)]
 mod texback;
 

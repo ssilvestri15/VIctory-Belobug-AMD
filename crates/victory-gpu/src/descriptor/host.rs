@@ -865,9 +865,10 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 /// Since the start: slots whose view a newer view of other memory there
 /// made stale; ranges of memory noted as mapped, unmapped or written;
 /// ranges dropped because no pass took them; slots made due by such
-/// ranges; and made slots whose memory was found unmapped (made null).
-pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// ranges; made slots whose memory was found unmapped (made null); and
+/// ranges added for the same pages shown at other addresses.
+pub(crate) static STALE: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// When a view the title writes makes older views of other memory stale
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
@@ -950,6 +951,11 @@ const COPIED_GRACE: u64 = 4;
 
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
+
+/// Since the start: texture views written into title slots past the host
+/// heap's count, and the highest such slot.
+pub(crate) static PAST_CAP: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
@@ -2005,6 +2011,16 @@ impl HostHeap {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).since(index)
     }
 
+    /// For the slow-slot lines (diagnostics): the frame slot `index` was
+    /// written in, the frame it was due from, its looks in a row, and
+    /// whether a draw read it through a table lately (at `frame`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slot_story(&self, index: u32, frame: u64) -> Option<(u64, u64, u8, bool)> {
+        let tabled = self.tabled_lately(index, frame);
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.slots.get(&index).map(|w| (w.written, w.due, w.looks, tabled))
+    }
+
     /// The texture view of title slot `index` (as handed out with `write`)
     /// was brought up to date: see [`HostHeap::texture_slot_done`].
     pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64)>) {
@@ -2078,6 +2094,31 @@ impl HostHeap {
             return 0;
         }
         join(&mut ranges);
+        // The same physical pages shown at other addresses: a file read or
+        // a write through one view fills the texture placed at another,
+        // with nothing told there (run 89: 104 textures picked by index
+        // found changed after their upload, their blocks shown elsewhere,
+        // the slot stale or black until a recheck). Here, not in
+        // [`remapped`], which runs under the runtime's locks.
+        // `VICTORY_REMAP_ALIASES=0`: the written addresses alone, as before.
+        static ALIASES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ALIASES.get_or_init(|| std::env::var_os("VICTORY_REMAP_ALIASES").is_none_or(|v| v != "0")) {
+            const K64: u64 = 64 << 10;
+            let mut aliases: Vec<(u64, u64)> = Vec::new();
+            for &(start, end) in &ranges {
+                for (page, others) in crate::inplace::shown_elsewhere(start as usize, end as usize) {
+                    // The part of the page written, at each other address.
+                    let page = page as u64;
+                    let (from, to) = (start.max(page) - page, end.min(page + K64) - page);
+                    aliases.extend(others.into_iter().map(|other| (other as u64 + from, other as u64 + to)));
+                }
+            }
+            if !aliases.is_empty() {
+                STALE[5].fetch_add(aliases.len() as u64, Relaxed);
+                ranges.extend(aliases);
+                join(&mut ranges);
+            }
+        }
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
@@ -2644,6 +2685,24 @@ impl HostHeap {
     /// `texture`, whether it now holds a view of a texture the title may
     /// fill; `seen` as for [`HostHeap::note_buffer`].
     fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
+        // Texture views the title writes into slots past this heap (the
+        // host's cap, 1,000,000 on NVIDIA): shaders that pick them by index
+        // read the null slot. Counted with the highest such index.
+        if texture && index >= self.count {
+            PAST_CAP[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PAST_CAP[1].fetch_max(u64::from(index), std::sync::atomic::Ordering::Relaxed);
+            static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 5 || n.is_power_of_two() {
+                tracing::info!(
+                    index,
+                    count = self.count,
+                    so_far = n + 1,
+                    highest = PAST_CAP[1].load(std::sync::atomic::Ordering::Relaxed),
+                    "a texture view written past the host heap's cap: shaders that pick it by index read the null slot"
+                );
+            }
+        }
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         // A table's slot lately: the draw that reads it uploads its
@@ -4347,6 +4406,11 @@ fn twin_uav(
 /// whole 256s, and at most the 64 KiB a shader can index. The host removes
 /// the device for a larger view, and the title's heap holds such sizes in
 /// slots it does not use.
+/// [`constant_bytes`], for the draws' tables.
+pub(crate) fn constant_bytes_of(size: u32) -> u32 {
+    constant_bytes(size)
+}
+
 fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)

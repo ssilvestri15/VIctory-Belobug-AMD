@@ -21,7 +21,10 @@ param(
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
-    VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
+    # VICTORY_CARD_STEPS off: done on the card, the fills of descriptor tables' constant buffers gave the
+    # skin and face shaders stale values (runs 93-103: faces black for seconds with 1 or 2, right with 0;
+    # about 9 ms a frame dearer). The title's own steps are left to the CPU until that is found.
+    VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '0'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
 }
@@ -35,6 +38,11 @@ if ($Safe) {
     $settings.VICTORY_SYNC_IN_PLACE = '1'; $settings.VICTORY_SYNC_FINE = '1'; $settings.VICTORY_SPANS_QUICK = '1'
     $settings.VICTORY_TEXTURE_POOL = '1'; $settings.VICTORY_RIPE_BLOCKS = '0'; $settings.VICTORY_TEXTURE_STAGE_MS = '16'
     $settings.VICTORY_POOL_SMALL = '0'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    # Renderer ports 1, 2, 5 and 7: the title's 32-bit graphics heap, its descriptor records and its
+    # constant buffers read by the card in place (runs 93-109 had them: 100-250 ms a frame in the opening
+    # cutscene; runs 111-112 without: 300-1,600 ms).
+    $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CBV = '1'
+    $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     # Windows outside buffers in card memory while the card is under 88% of its budget (runs 58-59: ~5 ms).
     $settings.VICTORY_WINDOWS_BAR_MB = '1024'; $settings.VICTORY_WINDOWS_ROOM_PERCENT = '88'
     # The title's own upscaler, as on Series X: on Series S it picks AMD FSR 4, a network in fp8 that

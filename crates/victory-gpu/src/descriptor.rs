@@ -1624,6 +1624,11 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, false)) {
+        #[cfg(feature = "diagnostics")]
+        if crate::declared::copiers_on() && resource[0] != 1 {
+            let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::declared::note_copy("placed texture view", at as usize, 1);
+        }
         record(handle, View::Placed(false, resource, desc));
     }
 }

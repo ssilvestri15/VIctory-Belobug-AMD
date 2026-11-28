@@ -3972,6 +3972,13 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+
+/// Whether title address `at` is in a constant buffer the title writes
+/// after its submit (`card_steps`' LATE), for the writers' census.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn late_cb(at: usize) -> bool {
+    card_steps::is_late(at)
+}
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -9595,7 +9602,7 @@ impl Meter {
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
                          {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
-                         {} made slots found unmapped and made null",
+                         {} made slots found unmapped and made null, {} ranges of the same pages at other addresses",
                         crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
@@ -9603,7 +9610,8 @@ impl Meter {
                         crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
-                        crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                        crate::descriptor::host::STALE[4].load(Ordering::Relaxed),
+                        crate::descriptor::host::STALE[5].load(Ordering::Relaxed)
                     );
                 }
                 tracing::info!(
@@ -9717,6 +9725,9 @@ impl Meter {
                         crate::declared::put_back_text(frames)
                     );
                     if let Some(text) = crate::declared::writers_text(frames) {
+                        tracing::info!("{text}");
+                    }
+                    if let Some(text) = crate::declared::copiers_text() {
                         tracing::info!("{text}");
                     }
                     if let Some(text) = crate::declared::blocks_text() {

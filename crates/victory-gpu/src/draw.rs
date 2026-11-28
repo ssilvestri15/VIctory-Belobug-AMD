@@ -2435,10 +2435,24 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
+        #[cfg(feature = "diagnostics")]
+        let (due_count, spent_before) = (due.len() as u64, SPENT.load(Ordering::Relaxed));
+        #[cfg(feature = "diagnostics")]
+        let mut taken = 0u64;
+        #[cfg(feature = "diagnostics")]
+        let mut stop = 0usize;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = if SPENT.load(Ordering::Relaxed) >= bytes_at_most { 1 } else { 2 };
+                }
                 served = false;
                 break;
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                taken += 1;
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -2697,6 +2711,40 @@ impl State {
                 use crate::texlate::{Kind, note};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
+                // Slots with their memory there brought up to date late:
+                // what kept them (`VICTORY_SLOW_SLOTS=<ms>`, diagnostics).
+                #[cfg(feature = "diagnostics")]
+                {
+                    static SLOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                    static TOLD: AtomicU64 = AtomicU64::new(0);
+                    let slow = *SLOW.get_or_init(|| {
+                        std::env::var("VICTORY_SLOW_SLOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+                    });
+                    let ms = crate::host::now_ms().saturating_sub(since);
+                    if slow > 0
+                        && since != 0
+                        && !waited
+                        && ms >= slow
+                        && {
+                            // One in 97 of them, over the whole run.
+                            let n = TOLD.fetch_add(1, Ordering::Relaxed);
+                            n % 97 == 0 && n / 97 < 600
+                        }
+                        && let Some((written, due, looks, tabled)) = host.texture_slot_story(index, frame)
+                    {
+                        tracing::info!(
+                            slot = index,
+                            ms,
+                            frame,
+                            written,
+                            due,
+                            looks,
+                            tabled,
+                            on_time,
+                            "slow slot: memory there, brought up to date late"
+                        );
+                    }
+                }
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
@@ -2783,6 +2831,39 @@ impl State {
         }
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+        }
+        // What the passes did (diagnostics): a line every 100 passes.
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::Mutex;
+            // passes, due, taken, bytes, µs, stops (none, bytes, time), most due
+            static SUM: Mutex<[u64; 9]> = Mutex::new([0; 9]);
+            let mut sum = SUM.lock().unwrap_or_else(|e| e.into_inner());
+            sum[0] += 1;
+            sum[1] += due_count;
+            sum[2] += taken;
+            sum[3] += SPENT.load(Ordering::Relaxed).saturating_sub(spent_before);
+            sum[4] += began.elapsed().as_micros() as u64;
+            sum[5 + stop] += 1;
+            sum[8] = sum[8].max(due_count);
+            if sum[0] >= 100 {
+                let n = sum[0] as f64;
+                tracing::info!(
+                    passes = sum[0],
+                    due_mean = format_args!("{:.0}", sum[1] as f64 / n),
+                    due_most = sum[8],
+                    taken_mean = format_args!("{:.0}", sum[2] as f64 / n),
+                    mb_mean = format_args!("{:.1}", sum[3] as f64 / n / 1048576.0),
+                    ms_mean = format_args!("{:.2}", sum[4] as f64 / n / 1000.0),
+                    stopped_by_bytes = sum[6],
+                    stopped_by_time = sum[7],
+                    finished = sum[5],
+                    budget_mb = bytes_at_most >> 20,
+                    span_ms = span.as_millis() as u64,
+                    "texture passes"
+                );
+                *sum = [0; 9];
+            }
         }
     }
 
@@ -3704,6 +3785,32 @@ impl State {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                        crate::port_cbv::in_place(size);
+                                        continue;
+                                    }
+                                    // No raw twin (a host heap capped at
+                                    // 1,000,000 views, NVIDIA, has no room
+                                    // for them): a constant buffer view
+                                    // where the bytes are, if they start on
+                                    // 256 and the view ends in the buffer.
+                                    // The card then reads them when it
+                                    // runs, behind what flights before it
+                                    // wrote there (the skinning passes
+                                    // write this heap and declare nothing:
+                                    // a copy on the CPU with the relay's
+                                    // second stage read them before those
+                                    // landed: faces black or blank).
+                                    // `VICTORY_CBV_IN_PLACE=0`: copied.
+                                    let gpu = shadow.gpu(address);
+                                    // SAFETY: a live buffer.
+                                    let base = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+                                    if cbv_in_place()
+                                        && gpu >= base
+                                        && gpu.is_multiple_of(256)
+                                        && gpu - base + u64::from(crate::descriptor::host::constant_bytes_of(size))
+                                            <= shadow.width()
+                                    {
+                                        host.constant_at(index, &shadow.buffer, gpu, size);
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }
@@ -4812,6 +4919,14 @@ fn frame_ms(frame: u64, now: u64) -> u64 {
         last.1 = now;
     }
     (last.2 as u64).max(1)
+}
+
+/// Whether a table's constant buffer in title memory in place that has no
+/// raw twin is given to the card where it is when it starts on 256 bytes
+/// (`VICTORY_CBV_IN_PLACE`, on; 0: copied at submission as before).
+fn cbv_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
