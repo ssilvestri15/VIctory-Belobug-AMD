@@ -3809,6 +3809,8 @@ pub(crate) fn install() {
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
+            #[cfg(feature = "diagnostics")]
+            crate::declared::note_writer(r.ExceptionAddress as usize, at);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Another thread may have opened the block since this one faulted
@@ -3838,6 +3840,7 @@ pub(crate) fn install() {
                     let held = began.elapsed().saturating_sub(waited).as_nanos() as u64;
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+                    crate::declared::note_writer(r.ExceptionAddress as usize, at);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }

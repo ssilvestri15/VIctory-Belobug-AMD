@@ -4962,6 +4962,11 @@ impl Host {
                                     continue;
                                 }
                             }
+                            // (`VICTORY_SKIP_WC_BACK`: what stays on the card
+                            // is not fetched either.)
+                            if crate::declared::skip_back(r.shadow.start_address() + lo, hi - lo) {
+                                continue;
+                            }
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
@@ -8885,6 +8890,9 @@ impl Batch {
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     if !title_dst {
         crate::declared::note_read(src as usize, len, std::panic::Location::caller());
+    } else {
+        // (A write of ours into a page left guarded on the card.)
+        crate::declared::release(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
@@ -9649,6 +9657,12 @@ impl Meter {
                         "what shaders wrote put into title memory per frame, by what the title declared of that memory: {}",
                         crate::declared::put_back_text(frames)
                     );
+                    if let Some(text) = crate::declared::writers_text(frames) {
+                        tracing::info!("{text}");
+                    }
+                    if let Some(text) = crate::declared::blocks_text() {
+                        tracing::info!("{text}");
+                    }
                     traffic::line(copy_stats_frames);
                     crate::copystat::log(copy_stats_frames);
                     for (why, n) in drops.iter().take(40) {

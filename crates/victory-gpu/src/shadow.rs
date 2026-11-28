@@ -4413,6 +4413,17 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                // Pages left guarded on the card read as zeros: nobody wrote
+                // them since (a write would have given them back), so they
+                // are taken as held.
+                let mut k = 0;
+                while k < n {
+                    let sub = (4096 - (at + k) % 4096).min(n - k);
+                    if crate::declared::guarded(at + k) {
+                        title[k..k + sub].copy_from_slice(&held[k..k + sub]);
+                    }
+                    k += sub;
+                }
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
                 for &(a, len) in &runs {

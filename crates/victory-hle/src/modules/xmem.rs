@@ -301,18 +301,24 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
-    match hooks()[0] {
+    let at = match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
             alloc(size, attributes)
         }
+    };
+    victory_gpu::declared::xalloc(at as usize, size, attributes);
+    if size >= 1 << 20 {
+        tracing::info!(size, attributes = format_args!("{attributes:#x}"), at = format_args!("{:#x}", at as usize), "XMemAlloc of a megabyte or more");
     }
+    at
 }
 
 /// See [`XMemAlloc`].
 pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
+    victory_gpu::declared::xfree(address as usize);
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {
