@@ -28,6 +28,11 @@ if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+    # As the VIctory-NVIDIA fork plays (RTX 4060 Laptop, runs 52-53: the window scene ~113 ms a frame
+    # instead of 124-142, 5.9 GB of video memory instead of 6.7, the picture the same).
+    $settings.VICTORY_SYNC_IN_PLACE = '1'; $settings.VICTORY_SYNC_FINE = '1'; $settings.VICTORY_SPANS_QUICK = '1'
+    $settings.VICTORY_TEXTURE_POOL = '1'; $settings.VICTORY_RIPE_BLOCKS = '0'; $settings.VICTORY_TEXTURE_STAGE_MS = '16'
+    $settings.VICTORY_POOL_SMALL = '0'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
