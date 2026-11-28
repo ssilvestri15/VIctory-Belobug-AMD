@@ -57,6 +57,23 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // DLSS (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`; ported from the VIctory-NVIDIA
+    // fork): Streamline is loaded before anything of the title or the host
+    // GPU, and fails soft. The title's FidelityFX upscaling (Series S) is then
+    // done by DLSS instead.
+    #[cfg(windows)]
+    {
+        let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+        asked.series_s = matches!(console, Console::SeriesS);
+        let available = victory_hle::streamline::init(&asked);
+        if asked.any() {
+            println!(
+                "upscaling      DLSS {}, frame generation {}",
+                if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
+                if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+            );
+        }
+    }
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
@@ -184,6 +201,13 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+    // The title's FidelityFX calls go through ours when DLSS or frame
+    // generation is on (bound as before otherwise).
+    #[cfg(windows)]
+    let interposed = victory_hle::modules::fidelityfx_dlss::Interpose { inner: &with_dlls };
+    #[cfg(windows)]
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
+    #[cfg(not(windows))]
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;

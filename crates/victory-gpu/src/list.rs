@@ -2491,3 +2491,31 @@ mod tests {
         }
     }
 }
+
+/// Work of ours at a place in a title list (DLSS in place of the title's
+/// FidelityFX upscaling, `crate::streamline`): it is given the host list
+/// there and says whether it recorded into it; if it did, what the title set
+/// is set again before the title's next draw or dispatch.
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+
+/// Runs `work` at this place of title list `this` (with `VICTORY_THIN=1`
+/// once the list's calls before it are translated). False if the list
+/// records nowhere.
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let Some(list) = thin::for_external(this) else {
+        return false;
+    };
+    let mut ran = false;
+    with_state(list, |host, state| {
+        if work(host) {
+            state.external_compute();
+        }
+        ran = true;
+    });
+    ran
+}

@@ -38,7 +38,14 @@ if ($Safe) {
     # The title's own upscaler, as on Series X: on Series S it picks AMD FSR 4, a network in fp8 that
     # costs this card some 12 ms a frame (run 61) and brings a 20 MB buffer up and back every frame
     # (run 64: ~78 ms a frame instead of ~92, the picture alike). -Fsr4K keeps FidelityFX.
-    if (-not $Fsr4K) { $settings.VICTORY_UPSCALER = '6' }
+    # With NVIDIA's Streamline DLLs (VICTORY_STREAMLINE_DIR, the folder of sl.interposer.dll): DLSS
+    # Super Resolution does that upscaling in FSR 4's place, from the same inputs (run 67: ~71-80 ms
+    # a frame, the picture right); its swap chain is Streamline's proxy so that it sees each present.
+    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { [Environment]::GetEnvironmentVariable('VICTORY_STREAMLINE_DIR', 'User') }
+    if (-not $Fsr4K -and $sl -and (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
+        $settings.VICTORY_DLSS = '1'; $settings.VICTORY_UPSCALER = '7'; $settings.VICTORY_STREAMLINE_PRESENT = '1'
+        $settings.VICTORY_STREAMLINE_DIR = $sl
+    } elseif (-not $Fsr4K) { $settings.VICTORY_UPSCALER = '6' }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
