@@ -7105,7 +7105,16 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload {
+            // Only one cut from a block, or one with tiles (levels on
+            // demand, which may be cut from blocks too): a committed
+            // texture cannot take an aliasing barrier, and one there was
+            // the end of runs 193 and 198 (textures the pool does not take,
+            // made committed).
+            if crate::pool::on()
+                && *first_upload
+                && (copy.tiled.is_some()
+                    || crate::pool::in_block(windows::core::Interface::as_raw(&copy.texture) as usize))
+            {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

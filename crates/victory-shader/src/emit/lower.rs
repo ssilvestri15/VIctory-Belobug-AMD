@@ -6834,7 +6834,8 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(other));
             // (Renderer port 5: the twin of a constant buffer's slot is a
             // raw view of its bytes, read as one.)
-            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+            let as_raw = super::shader::constants_raw()
+                && (super::shader::raw_views() != 0 || super::shader::constants_in_slots());
             let h = if as_raw {
                 self.handle(site, src, false, (11, 0))?
             } else {
@@ -7450,7 +7451,9 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        if super::shader::raw_views() == 0 {
+        // (With no twins, through the slot itself if the host makes constant
+        // buffers' slots raw views: `constants_in_slots`.)
+        if super::shader::raw_views() == 0 && !super::shader::constants_in_slots() {
             return Ok(None);
         }
         let x = self.x;
@@ -7462,7 +7465,11 @@ impl<'a> Lower<'a> {
                 .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap)),
             _ => false,
         });
-        if !through_heap {
+        // With constant buffers' slots raw views (`constants_in_slots`), every
+        // source `handle` reads from a heap slot is read raw: a constant
+        // buffer view read there would find a raw view.
+        let in_slots = super::shader::constants_in_slots() && !matches!(src, Source::Constant(_));
+        if !through_heap && !in_slots {
             return Ok(None);
         }
         // (Raw, so `raw_twin` gives the twin's index.)

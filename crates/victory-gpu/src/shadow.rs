@@ -3380,6 +3380,11 @@ impl Shadow {
             }
             return;
         }
+        // Diagnostics (`VICTORY_NO_BACK`): ranges the title's CPU never reads,
+        // written by shaders alone (the skinning ring): nothing copied back.
+        if no_back(address, len) {
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -5381,7 +5386,37 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// Diagnostics (`VICTORY_CARVE=<start>+<len>,...`, hex): ranges of title
+/// memory in place (renderer port 1's heap) given a copy of their own in the
+/// card's memory, found before the heap's by asks that lie inside them: the
+/// instance culling's lists, counters and indirect arguments
+/// (CS_Prop_BatchCull writes them with atomics across PCIe when in place).
+/// Asks wider than a range (the whole-heap views) still find the heap.
+fn carves() -> &'static [(u64, u64)] {
+    static RANGES: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
+    RANGES.get_or_init(|| {
+        let Ok(v) = std::env::var("VICTORY_CARVE") else { return Vec::new() };
+        let parse = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        let r: Vec<(u64, u64)> = v
+            .split(',')
+            .filter_map(|p| {
+                let (a, l) = p.split_once('+')?;
+                Some((parse(a)?, parse(l)?))
+            })
+            .collect();
+        for (i, &(start, len)) in r.iter().enumerate() {
+            register(CARVED - i, start, len);
+        }
+        tracing::info!(?r, "title memory carved out of the in-place heap into the card's memory (VICTORY_CARVE)");
+        r
+    })
+}
+
+/// The resource keys of [`carves`]' entries: from here down.
+const CARVED: usize = usize::MAX - 1;
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let _ = carves();
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5429,11 +5464,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards() && (size >= card_limits().0 || card_all() || written_on_card(size));
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        let carved = key.1 > CARVED - 64;
+        if !carved && let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        if !big && !carved && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -6211,4 +6247,33 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// `VICTORY_NO_BACK=<start>+<len>,...` (hex): title memory ranges whose
+/// shader writes are not copied back to the title, as for memory in place:
+/// buffers the title's CPU never reads (the skinning rings that
+/// `FUN_1427c0400` makes, 25 and 50 MB, written by the skinning passes and
+/// read by vertex programs). For measuring what their copy-back costs.
+fn no_back(address: u64, len: u64) -> bool {
+    static RANGES: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
+    let ranges = RANGES.get_or_init(|| {
+        let Ok(v) = std::env::var("VICTORY_NO_BACK") else { return Vec::new() };
+        // `all`: no shader write is copied back (the most this can save).
+        if v.trim() == "all" {
+            tracing::warn!("no shader write is copied back to the title (VICTORY_NO_BACK=all)");
+            return vec![(0, u64::MAX)];
+        }
+        let parse = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        let r: Vec<(u64, u64)> = v
+            .split(',')
+            .filter_map(|p| {
+                let (a, l) = p.split_once('+')?;
+                let (a, l) = (parse(a)?, parse(l)?);
+                Some((a, a + l))
+            })
+            .collect();
+        tracing::info!(?r, "shader writes not copied back to the title (VICTORY_NO_BACK)");
+        r
+    });
+    ranges.iter().any(|&(a, e)| address >= a && address.saturating_add(len) <= e)
 }

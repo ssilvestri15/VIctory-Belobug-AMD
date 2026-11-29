@@ -2977,6 +2977,24 @@ impl HostHeap {
     }
 
     /// Where the raw twin of slot `index` is made.
+    /// Where the raw view of a constant buffer in slot `index` goes: its twin,
+    /// or with no twins and `VICTORY_CBV_SLOTS=1` the slot itself
+    /// ([`victory_shader::emit::constants_in_slots`]: shaders read constant
+    /// buffers' slots as raw views).
+    fn constant_twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        self.twin(index)
+            .or_else(|| (!self.sampler && victory_shader::emit::constants_in_slots()).then(|| self.at(index)))
+    }
+
+    /// With constant buffers' raw views in their own slots (no twins,
+    /// [`Self::constant_twin`]): the raw view made last, over the constant
+    /// buffer view [`Self::put`] sent first, goes to slot `index` too.
+    fn put_constant_in_slot(&self, index: u32) {
+        if !self.sampler && self.twin(index).is_none() && victory_shader::emit::constants_in_slots() {
+            self.put(index);
+        }
+    }
+
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
     }
@@ -3165,7 +3183,7 @@ impl HostHeap {
         };
         self.put(index);
         // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+        let twin = self.constant_twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
             // SAFETY: a live buffer that holds the range.
             let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
@@ -3176,7 +3194,8 @@ impl HostHeap {
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
+                        // SAFETY: a live buffer.
+                        NumElements: (u64::from(raw_constant_bytes(size)).min(unsafe { buffer.GetDesc().Width } - first * 4) / 4) as u32,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -3184,8 +3203,12 @@ impl HostHeap {
             };
             // SAFETY: as above, and a slot of our heaps.
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+        } else if victory_shader::emit::constants_in_slots() && self.twin(index).is_none() {
+            // A null constant buffer, read raw: a null raw view.
+            null_buffer_view(self.at(index));
         }
         self.twin_made(index, twin.is_some());
+        self.put_constant_in_slot(index);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep(index, holds.then(|| buffer.clone()));
@@ -3200,13 +3223,13 @@ impl HostHeap {
     /// bytes as before).
     pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
         let Some(host) = host() else { return false };
-        let Some(twin) = self.twin(index) else { return false };
+        let Some(twin) = self.constant_twin(index) else { return false };
         // SAFETY: a live buffer.
         let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
         let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o)) else {
             return false;
         };
-        let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+        let bytes = u64::from(raw_constant_bytes(size)).min(width - offset) & !3;
         if bytes == 0 {
             return false;
         }
@@ -3236,6 +3259,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
+        self.put_constant_in_slot(index);
         self.keep(index, Some(buffer.clone()));
         true
     }
@@ -4411,6 +4435,19 @@ pub(crate) fn constant_bytes_of(size: u32) -> u32 {
     constant_bytes(size)
 }
 
+/// The bytes a constant buffer's raw view shows: [`constant_bytes`], or with
+/// `VICTORY_CBV_SLOTS_WIDE=1` 64 KiB whatever its size (the end of its
+/// buffer bounds it): a constant buffer view on NVIDIA lets reads past its
+/// size through, a raw view gives zeros there.
+fn raw_constant_bytes(size: u32) -> u32 {
+    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *WIDE.get_or_init(|| std::env::var_os("VICTORY_CBV_SLOTS_WIDE").is_some_and(|v| v == "1")) {
+        64 << 10
+    } else {
+        constant_bytes(size)
+    }
+}
+
 fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)
@@ -4442,7 +4479,7 @@ fn constant_twinned(
     } else {
         D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
     };
-    let bytes = u64::from(constant_bytes(size)).min(room) & !3;
+    let bytes = u64::from(raw_constant_bytes(size)).min(room) & !3;
     // SAFETY: slots of our heaps; the ranges lie in the live buffer.
     unsafe {
         host.device.CreateConstantBufferView(Some(&cbv), at);
@@ -4489,6 +4526,8 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // (No twins: the slot itself is the raw view, `constants_in_slots`.)
+            let twin = twin.or_else(|| victory_shader::emit::constants_in_slots().then_some(at));
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
@@ -5132,6 +5171,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         View::Placed(false, _, desc) => {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
+        View::Constant(..) if victory_shader::emit::constants_in_slots() => return null_buffer_view(at),
         View::Constant(..) => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
             // SAFETY: a slot of our heap; a zero location makes a null view.

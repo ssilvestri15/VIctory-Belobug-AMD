@@ -898,6 +898,11 @@ fn log_memory() {
     {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let o = crate::pool::occupancy();
+        tracing::info!(
+            "memory in blocks, how full: {} blocks of textures, {} of them empty; {:.0} MB free inside the others              ({} of them less than a quarter full); {:.0} MB of pieces resting before reuse",
+            o[0], o[1], o[2] as f64 / (1 << 20) as f64, o[4], o[3] as f64 / (1 << 20) as f64
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
@@ -1026,6 +1031,26 @@ fn log_memory() {
         mb(kept[6]),
         big_blocks(),
     );
+    {
+        let o = crate::resource::overlap();
+        let mb = |b: u64| b as f64 / (1 << 20) as f64;
+        tracing::info!(
+            "memory, texture overlap: host copies the host renders to or writes {:.0} MB over {:.0} MB of              title memory ({} of them {:.0} MB share title memory with another); host copies the title              fills {:.0} MB over {:.0} MB of title memory ({} of them {:.0} MB share)",
+            mb(o[0][0]),
+            mb(o[0][1]),
+            o[0][2],
+            mb(o[0][3]),
+            mb(o[1][0]),
+            mb(o[1][1]),
+            o[1][2],
+            mb(o[1][3]),
+        );
+        let w: Vec<u64> = crate::resource::LEVELS_WHY.iter().map(|a| a.load(Relaxed)).collect();
+        tracing::info!(
+            "memory, levels on demand candidates: {} made level by level, {} not readable, {} under the floor,              {} holding every level, {} no reserved texture, {} not cut into tiles",
+            w[0], w[1], w[2], w[3], w[4], w[5]
+        );
+    }
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.

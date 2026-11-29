@@ -144,6 +144,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // And read through their own slots (`VICTORY_CBV_SLOTS=1`): without it
+        // here, runs with it were served the translations made without it
+        // (constant buffer reads of slots that hold raw views: black frames).
+        if victory_shader::emit::constants_in_slots() {
+            bytes.extend_from_slice(b"VICTORY_CBV_SLOTS=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

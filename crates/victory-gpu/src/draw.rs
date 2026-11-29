@@ -2973,8 +2973,12 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let ev = self.event_begin(list, "dispatch");
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        event_end(list, ev);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3113,6 +3117,21 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+    }
+
+    /// Diagnostics (`VICTORY_GPU_EVENTS=1`): opens a GPU event named for
+    /// this command and its pipeline, so a GPU trace (Nsight, PIX) times
+    /// each shader; whether one was opened.
+    #[cfg(feature = "diagnostics")]
+    fn event_begin(&self, list: &HostList, kind: &str) -> bool {
+        if !gpu_events() {
+            return false;
+        }
+        let name = crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.to_string());
+        let text: Vec<u16> = format!("{kind} {name}").encode_utf16().chain([0]).collect();
+        // SAFETY: an open list; the name is copied when recorded.
+        unsafe { list.list.BeginEvent(0, Some(text.as_ptr().cast()), 2 * text.len() as u32) };
+        true
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3784,7 +3803,7 @@ impl State {
                         if crate::port_cbv::in_place_on() {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                    if raw_at_on() && host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }
@@ -3959,11 +3978,15 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            let ev = self.event_begin(list, "draw");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            event_end(list, ev);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4088,11 +4111,15 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            let ev = self.event_begin(list, "indexed");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            event_end(list, ev);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4376,6 +4403,8 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        #[cfg(feature = "diagnostics")]
+        let ev = self.event_begin(list, "indirect");
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -4388,6 +4417,8 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        event_end(list, ev);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -4921,6 +4952,14 @@ fn frame_ms(frame: u64, now: u64) -> u64 {
     (last.2 as u64).max(1)
 }
 
+/// Whether a table's constant buffer in title memory in place is given as a
+/// raw view of its bytes (`VICTORY_CBV_RAW_AT`, on; 0: only as a constant
+/// buffer view on 256 bytes, else copied). For bisecting.
+fn raw_at_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_RAW_AT").is_none_or(|v| v != "0"))
+}
+
 /// Whether a table's constant buffer in title memory in place that has no
 /// raw twin is given to the card where it is when it starts on 256 bytes
 /// (`VICTORY_CBV_IN_PLACE`, on; 0: copied at submission as before).
@@ -5001,5 +5040,22 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// Whether each draw and dispatch is wrapped in a GPU event
+/// (`VICTORY_GPU_EVENTS=1`).
+#[cfg(feature = "diagnostics")]
+fn gpu_events() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_EVENTS").is_some_and(|v| v == "1"))
+}
+
+/// Closes the event [`State::event_begin`] opened.
+#[cfg(feature = "diagnostics")]
+fn event_end(list: &HostList, began: bool) {
+    if began {
+        // SAFETY: an open list with an event open.
+        unsafe { list.list.EndEvent() };
     }
 }

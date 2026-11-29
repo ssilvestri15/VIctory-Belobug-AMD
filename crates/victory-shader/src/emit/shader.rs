@@ -233,6 +233,28 @@ pub fn constants_raw() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_in_slots`]' switch.
+    pub(crate) static CBV_SLOTS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 on a host with no raw twins (a view heap capped at 1,000,000 views,
+/// NVIDIA; `VICTORY_CBV_SLOTS=1`, off by default): a table's constant buffer is read as raw
+/// bytes through its own slot, which the host makes a raw view of the constant buffer's bytes
+/// instead of a constant buffer view. So the host can give the card the title's bytes where
+/// they are (on 16 bytes) without a second view per slot.
+pub fn constants_in_slots() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CBV_SLOTS_HERE.get() {
+        return on && constants_raw() && raw_views() == 0;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    constants_raw()
+        && raw_views() == 0
+        && *ON.get_or_init(|| std::env::var("VICTORY_CBV_SLOTS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]

@@ -784,6 +784,73 @@ impl Rig {
         })
     }
 
+    /// A compute shader reads the buffer's first two words as raw bytes, through
+    /// a raw view in a descriptor table (`table`) or as a root SRV, and
+    /// stores their sum through a root unordered-access view in its third
+    /// (`VICTORY_CBV_SLOTS`: whether the card reads memory in place through
+    /// a raw view as through a constant buffer view).
+    fn shade_raw(&mut self, buffer: &ID3D12Resource, table: bool) -> windows::core::Result<()> {
+        let source = if table {
+            "#define RS \"DescriptorTable(SRV(t0)), UAV(u0)\"
+ByteAddressBuffer r : register(t0);
+RWByteAddressBuffer b : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { b.Store(8, r.Load(0) + r.Load(4)); }
+"
+        } else {
+            "#define RS \"SRV(t0), UAV(u0)\"
+ByteAddressBuffer r : register(t0);
+RWByteAddressBuffer b : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { b.Store(8, r.Load(0) + r.Load(4)); }
+"
+        };
+        let mut code: Option<ID3DBlob> = None;
+        // SAFETY: as in `shade`.
+        let (root, pso, heap): (ID3D12RootSignature, ID3D12PipelineState, ID3D12DescriptorHeap) = unsafe {
+            D3DCompile(source.as_ptr().cast(), source.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
+            let code = code.ok_or_else(windows::core::Error::empty)?;
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+            let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                ..Default::default()
+            })?;
+            let heap: ID3D12DescriptorHeap = self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 64, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            };
+            self.device.CreateShaderResourceView(buffer, Some(&raw), heap.GetCPUDescriptorHandleForHeapStart());
+            (root, pso, heap)
+        };
+        // SAFETY: an open list of ours; the views name a live buffer.
+        self.run(|list| unsafe {
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            if table {
+                list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            } else {
+                list.SetComputeRootShaderResourceView(0, buffer.GetGPUVirtualAddress());
+            }
+            list.SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+        })
+    }
+
     /// Milliseconds the card takes to copy `bytes` of `from` into its own
     /// memory, the best of three.
     fn copy_ms(&mut self, from: &ID3D12Resource, bytes: u64) -> windows::core::Result<f64> {
@@ -942,6 +1009,18 @@ unsafe fn private(p: &mut Probe, rig: &mut Rig) {
                 let shaded = rig.shade(buffer.GetGPUVirtualAddress());
                 let shader = shaded.is_ok() && memory.cast::<[u32; 3]>().read()[2] == 42;
                 p.part_writes = copied && shader;
+                memory.cast::<[u32; 3]>().write([40, 3, 0]);
+                let by_table = rig.shade_raw(buffer, true);
+                let table_ok = by_table.is_ok() && memory.cast::<[u32; 3]>().read()[2] == 43;
+                let table_got = memory.cast::<[u32; 3]>().read()[2];
+                memory.cast::<[u32; 3]>().write([40, 4, 0]);
+                let by_root = rig.shade_raw(buffer, false);
+                let root_ok = by_root.is_ok() && memory.cast::<[u32; 3]>().read()[2] == 44;
+                p.lines.push(format!(
+                    "  a shader reads the memory as raw bytes: through a raw view in a descriptor table {table_ok} (got {table_got}, {}); as a root SRV {root_ok} ({})",
+                    hr(&by_table),
+                    hr(&by_root)
+                ));
                 p.lines.push(format!(
                     "  the CPU reads at the memory's address what the GPU wrote: by a copy {copied}; by a shader through unordered access {shader} ({}); \
                      write watching saw {} of the copy's 16 pages{}",

@@ -123,7 +123,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDE_CONSTANT, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constant_marks, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constant_marks, constants_in_slots, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -2448,6 +2448,26 @@ mod tests {
         };
         let (before, after) = (lowered(false), lowered(true));
         assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        // No twins, constant buffers' slots raw (`constants_in_slots`): the
+        // table's constant buffer is read raw at its own slot.
+        super::shader::CBV_SLOTS_HERE.set(Some(true));
+        super::shader::CONSTANTS_RAW_HERE.set(Some(true));
+        super::shader::RAW_VIEWS_HERE.set(Some(0));
+        let slots = {
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            super::lower::lower(&super::lower::Parts {
+                native: &native, p: &p, st: &st, io: &io, res: &res,
+                inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0,
+            })
+            .unwrap()
+        };
+        super::shader::CBV_SLOTS_HERE.set(None);
+        super::shader::CONSTANTS_RAW_HERE.set(None);
+        super::shader::RAW_VIEWS_HERE.set(None);
+        assert_ne!(before.dxil, slots.dxil, "constants in slots change the translation");
         let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
         let other: Vec<u32> = vec![0xdead_beef; 64];
         let s0 = 8u32;

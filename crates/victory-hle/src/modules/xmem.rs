@@ -536,6 +536,38 @@ impl Physical {
                 section: s.section.clone(),
             })
     }
+
+    /// Whether the pages from `at` on show `slices` already, one each
+    /// (`None`: nothing to show, which never matches).
+    fn shows(&self, at: usize, slices: &[Option<Slice>]) -> bool {
+        slices.iter().enumerate().all(|(i, want)| {
+            want.as_ref().is_some_and(|want| {
+                self.slice_at(at + i * PAGE)
+                    .is_some_and(|have| Arc::ptr_eq(&have.section, &want.section) && have.index == want.index)
+            })
+        })
+    }
+}
+
+/// Whether a page mapped again where it is shown already is left as it is
+/// (`VICTORY_MAP_SAME=1`): the same page at the same address reads and
+/// writes the same bytes, and its unmapping and mapping cost a millisecond
+/// or more each in the world (run 181: 1-2 s of mapping calls a second).
+fn same_pages() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_MAP_SAME").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// Pages left as they were by [`same_pages`], and of all asked for.
+static SAME: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn same_counted(left: usize, asked: usize) {
+    let before = SAME[0].fetch_add(left as u64, Ordering::Relaxed);
+    let all = SAME[1].fetch_add(asked as u64, Ordering::Relaxed) + asked as u64;
+    let now = before + left as u64;
+    if before / 20_000 != now / 20_000 || (before == 0 && left > 0) {
+        tracing::info!(left = now, asked = all, "title pages mapped again where they are shown already, left as they were (VICTORY_MAP_SAME)");
+    }
 }
 
 /// The title's pages by number.
@@ -655,55 +687,71 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    let Some(_bytes) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+    // Pagefile-backed sections, their pages committed when first mapped or
+    // written (`commit`): the title asks for 6.1 GiB at once, which a busy
+    // host often cannot commit (error 1450). Cut into sections of at most
+    // [`section_pages`]: unmapping any view takes its section's one
+    // exclusive lock (`MiManageSubsectionView`), and with all 6 GiB one
+    // section the title's mapping calls and the GPU's page-mapping copies
+    // stood in one queue there, 0.5 to 1 ms a call (run 202's kernel trace).
+    let most = section_pages().unwrap_or(n).max(1);
+    let mut sections = Vec::new();
+    let mut left = n;
+    while left > 0 {
+        let pages_here = left.min(most);
+        let bytes = pages_here * PAGE;
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                // Under Wine a committed section is a sparse file, free until
+                // touched, and committing a reserved one page by page costs a
+                // wineserver request each that scans every range committed so
+                // far: commit it whole there.
+                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                (bytes as u64 >> 32) as u32,
+                bytes as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+            for section in sections {
+                drop(section);
+            }
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        // For the GPU side's in-place census: only a committed section can be
+        // opened as a host heap.
+        victory_gpu::title_memory_section(handle as usize, bytes as u64, on_wine());
+        sections.push(Arc::new(Section {
+            handle,
+            pages: pages_here,
+            window: std::sync::OnceLock::new(),
+            committed: (0..pages_here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        }));
+        left -= pages_here;
     }
     tracing::debug!(
         n,
+        sections = sections.len(),
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
     for index in 0..n {
         let slice = Slice {
-            section: section.clone(),
-            index,
+            section: sections[index / most].clone(),
+            index: index % most,
         };
         table.pages.insert(first + index * FRAMES, slice);
     }
@@ -715,6 +763,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
     1
+}
+
+/// The most pages one section holds (`VICTORY_SECTION_MB`, 512 unless
+/// set; 0: one section an allocation, as before).
+fn section_pages() -> Option<usize> {
+    static PAGES: LazyLock<Option<usize>> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_SECTION_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(512);
+        (mb > 0).then(|| (mb << 20) / PAGE)
+    });
+    *PAGES
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -1219,6 +1277,19 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
+    if same_pages()
+        && let Some(pages) = &pages
+    {
+        let slices: Vec<Option<Slice>> = {
+            let table = page_table();
+            pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+        };
+        if n > 0 && physical.shows(base, &slices) {
+            same_counted(n, n);
+            return address;
+        }
+        same_counted(0, n);
+    }
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
@@ -1302,6 +1373,14 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
+    if same_pages() && from != 0 && len > 0 {
+        let wanted: Vec<Option<Slice>> = (0..len).step_by(PAGE).map(|k| physical.slice_at(from + k)).collect();
+        if physical.shows(to, &wanted) {
+            same_counted(wanted.len(), wanted.len());
+            return true;
+        }
+        same_counted(0, wanted.len());
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
@@ -1540,6 +1619,11 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    if same_pages() {
+        let asked = ops.len();
+        ops.retain(|op| op.slice.is_none() || !physical.shows(op.at, std::slice::from_ref(&op.slice)));
+        same_counted(asked - ops.len(), asked);
+    }
     for op in &mut ops {
         let there = physical
             .views
@@ -2549,6 +2633,82 @@ mod tests {
             );
         }
         assert_eq!(XMemFreePhysicalPages(1024, pages.as_ptr()), 1);
+    }
+
+    /// What one map and unmap of a page costs as the world has it: many
+    /// views mapped, and other threads changing protections or faulting in
+    /// fresh memory meanwhile (run 181: from 0.015 ms a call to ~1 ms once
+    /// the world loads).
+    /// `cargo test --release -p victory-hle --lib map_cost_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn map_cost_bench() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        const OTHERS: usize = 30_000;
+        let pages = allocate(OTHERS + 256);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), (OTHERS + 256) * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let measure = |label: &str| {
+            let at: Vec<*mut c_void> = (0..256).map(|i| (a + i * PAGE) as *mut c_void).collect();
+            let began = Instant::now();
+            let mut calls = 0u64;
+            while began.elapsed() < Duration::from_secs(3) {
+                assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), 256, pages.as_ptr()), 1);
+                assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), 256, std::ptr::null()), 1);
+                calls += 512;
+            }
+            println!("{label}: {:.1} us a page mapped or unmapped", began.elapsed().as_secs_f64() * 1e6 / calls as f64);
+        };
+        measure("alone");
+        // The other views, one page each, written once.
+        let others: Vec<*mut c_void> = (0..OTHERS).map(|i| (a + (256 + i) * PAGE) as *mut c_void).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(others.as_ptr(), OTHERS, pages[256..].as_ptr()), 1);
+        for &o in &others {
+            // SAFETY: a mapped page of ours.
+            unsafe { o.cast::<u8>().write(1) };
+        }
+        measure("with 30,000 other views");
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let stop = &stop;
+                s.spawn(move || {
+                    let mut i = t;
+                    let mut old = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        let p = (a + (256 + i % OTHERS) * PAGE) as *mut c_void;
+                        // SAFETY: a mapped page of ours.
+                        unsafe {
+                            VirtualProtect(p, PAGE, PAGE_READONLY, &mut old);
+                            VirtualProtect(p, PAGE, PAGE_READWRITE, &mut old);
+                        }
+                        i += 8;
+                    }
+                });
+            }
+            measure("with 30,000 views and 8 threads changing protections");
+            stop.store(true, Ordering::Relaxed);
+        });
+        stop.store(false, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let stop = &stop;
+                s.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let mut v = vec![0u8; 4 << 20];
+                        for k in (0..v.len()).step_by(4096) {
+                            v[k] = 1;
+                        }
+                        std::hint::black_box(&v);
+                    }
+                });
+            }
+            measure("with 30,000 views and 8 threads faulting in fresh memory");
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(XMemMapPhysicalPagesScatter(others.as_ptr(), OTHERS, std::ptr::null()), 1);
+        assert_eq!(XMemFreePhysicalPages(OTHERS + 256, pages.as_ptr()), 1);
     }
 
     /// `n` pages of one new allocation.

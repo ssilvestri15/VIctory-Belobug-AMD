@@ -1612,6 +1612,11 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
+/// Candidates for levels on demand (`crate::tiles`) by what became of them:
+/// made so, not readable, under the floor, holding every level, no reserved
+/// texture, not cut into tiles (diagnostics, for the memory line).
+pub(crate) static LEVELS_WHY: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
@@ -1659,6 +1664,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 .as_ref()
                 .zip(crate::host::host())
                 .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
+            // Why a candidate is not made level by level (diagnostics).
+            let why = if !readable {
+                1
+            } else if bytes < crate::tiles::floor() {
+                2
+            } else if !partly {
+                3
+            } else if reserved.is_none() {
+                4
+            } else if cut.is_none() {
+                5
+            } else {
+                0
+            };
+            LEVELS_WHY[why].fetch_add(1, Relaxed);
             // (Both or neither: a reserved texture the card will not cut
             // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
@@ -2157,7 +2177,16 @@ pub(crate) fn let_go_idle() {
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+                // Those in nearly empty blocks of textures first (their
+                // blocks go back whole), then the longest idle.
+                let sparse = r
+                    .host
+                    .made
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(host, _)| crate::pool::in_sparse_block(windows::core::Interface::as_raw(&host.texture) as usize));
+                by_age.push((u64::from(!sparse) << 40 | (used & 0xffff_ffff), at));
             }
         }
         by_age.sort_unstable();
@@ -2354,6 +2383,64 @@ pub(crate) fn census() -> [u64; 10] {
         }
     }
     count
+}
+
+/// For the memory line: how much title memory our host textures stand
+/// for. For those the host renders to or writes (index 0) and those the
+/// title fills (1): the host copies' bytes, the bytes of title memory under
+/// them all counted once, the copies whose title memory another copy also
+/// covers and their bytes. The console reuses one stretch of memory for
+/// textures not needed at the same time (render targets of different
+/// passes); each of ours is its own allocation on the card.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn overlap() -> [[u64; 4]; 2] {
+    let mut spans: [Vec<(usize, usize, u64)>; 2] = [Vec::new(), Vec::new()];
+    for &at in textures().iter() {
+        // SAFETY: as in `census`.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        let Some(size) = footprint(&r.desc).map(|f| f.size as usize) else {
+            continue;
+        };
+        let start = r.data() as usize;
+        let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+        spans[usize::from(host.filled)].push((start, start + size, bytes));
+    }
+    let mut out = [[0u64; 4]; 2];
+    for (kind, list) in spans.iter_mut().enumerate() {
+        list.sort_unstable();
+        let mut reach = 0usize;
+        let mut covered = 0u64;
+        let mut shared = vec![false; list.len()];
+        let mut last_reaching = usize::MAX;
+        for (i, &(start, end, bytes)) in list.iter().enumerate() {
+            out[kind][0] += bytes;
+            if start < reach {
+                shared[i] = true;
+                if last_reaching != usize::MAX {
+                    shared[last_reaching] = true;
+                }
+                covered += end.saturating_sub(reach) as u64;
+            } else {
+                covered += (end - start) as u64;
+            }
+            if end > reach {
+                reach = end;
+                last_reaching = i;
+            }
+        }
+        out[kind][1] = covered;
+        for (i, &(_, _, bytes)) in list.iter().enumerate() {
+            if shared[i] {
+                out[kind][2] += 1;
+                out[kind][3] += bytes;
+            }
+        }
+    }
+    out
 }
 
 /// Host textures alive (the title's and the twins) and the bytes the host
@@ -2585,8 +2672,12 @@ fn host_texture_as(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
+    // in no texel). Not a reserved one (levels on demand, `crate::tiles`):
+    // a piece of a block is placed memory, which the card cannot give tiles
+    // (run 190: every candidate came back without a tiling and was made
+    // whole, as before).
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -2779,6 +2870,20 @@ fn hand_out_resource(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = (state, clear);
+    // Diagnostics: who in the title makes its big buffers (the ones whose
+    // host copies are refreshed most), to read those functions in the exe.
+    #[cfg(feature = "diagnostics")]
+    if desc.dimension == 1 && desc.width >= 16 << 20 {
+        let callers = crate::declared::title_callers().unwrap_or_default();
+        let named: Vec<String> = callers.iter().filter(|&&c| c != 0).map(|&c| crate::declared::module_name(c)).collect();
+        tracing::info!(
+            width = desc.width,
+            flags = format_args!("{:#x}", desc.flags),
+            heap_type = heap.kind,
+            "a big title buffer is made, by {}",
+            named.join(" < ")
+        );
+    }
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,

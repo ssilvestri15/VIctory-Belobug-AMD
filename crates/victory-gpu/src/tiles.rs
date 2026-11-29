@@ -71,6 +71,9 @@ const HEAP_TILES: u32 = 1024;
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
+/// Levels given tiles cut from the blocks of textures (`crate::pool::tiles`).
+pub(crate) static STATS_IN_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
 /// Whether textures are made this way: the switch
 /// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
@@ -245,6 +248,8 @@ struct Given {
     packed: bool,
     /// The runs taken: the heap's place, first tile, tiles.
     runs: Vec<(usize, u32, u32)>,
+    /// Runs cut from the blocks of textures (`crate::pool::tiles`).
+    pieces: Vec<crate::pool::TilePiece>,
 }
 
 /// A host texture made without memory, and the tiles its levels have been
@@ -300,7 +305,29 @@ impl Tiled {
             );
         }
         let standard_levels = u32::from(packed.NumStandardMips);
+        let refused = |why: &str| {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 20 {
+                // SAFETY: a live texture.
+                let d = unsafe { texture.GetDesc() };
+                tracing::info!(
+                    why,
+                    levels,
+                    total,
+                    count,
+                    standard = packed.NumStandardMips,
+                    packed_mips = packed.NumPackedMips,
+                    packed_tiles = packed.NumTilesForPackedMips,
+                    width = d.Width,
+                    height = d.Height,
+                    format = d.Format.0,
+                    first = ?tilings.first().map(|t| (t.WidthInTiles, t.HeightInTiles, t.DepthInTiles, t.StartTileIndexInOverallResource)),
+                    "levels on demand: the card's tiling of a texture refused"
+                );
+            }
+        };
         if total == 0 || standard_levels + u32::from(packed.NumPackedMips) != levels || standard_levels > count {
+            refused("levels or count");
             return None;
         }
         let mut standard = Vec::with_capacity(standard_levels as usize);
@@ -311,12 +338,14 @@ impl Tiled {
                 .and_then(|n| n.checked_mul(u32::from(tiling.DepthInTiles)))
                 .unwrap_or(0);
             if tiles == 0 || tiles > HEAP_TILES || tiling.StartTileIndexInOverallResource == D3D12_PACKED_TILE {
+                refused("a standard level");
                 return None;
             }
             standard.push(tiles);
         }
         let packed_tiles = if packed.NumPackedMips > 0 { packed.NumTilesForPackedMips } else { 0 };
         if (packed.NumPackedMips > 0 && packed_tiles == 0) || packed_tiles > HEAP_TILES {
+            refused("packed levels");
             return None;
         }
         let full = u64::from(total) * TILE;
@@ -328,6 +357,7 @@ impl Tiled {
                 levels: vec![false; standard.len()],
                 packed: false,
                 runs: Vec::new(),
+                pieces: Vec::new(),
             }),
             standard,
             packed: packed_tiles,
@@ -530,8 +560,16 @@ impl Tiled {
             wanted.push((first_packed, self.packed, None));
         }
         for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
-                continue;
+            // First from the free room of the blocks of textures, then from
+            // heaps of tiles of our own.
+            let (heap, index, runs, piece) = match crate::pool::tiles(u64::from(tiles) * TILE) {
+                Some((heap, start, piece)) => (heap, usize::MAX, vec![((start / TILE) as u32, tiles)], Some(piece)),
+                None => {
+                    let Some((heap, index, runs)) = take(device, tiles) else {
+                        continue;
+                    };
+                    (heap, index, runs, None)
+                }
             };
             let at = D3D12_TILED_RESOURCE_COORDINATE {
                 X: 0,
@@ -573,8 +611,16 @@ impl Tiled {
                 Some(level) => given.levels[level] = true,
                 None => given.packed = true,
             }
-            for &(start, count) in &runs {
-                given.runs.push((index, start, count));
+            match piece {
+                Some(piece) => {
+                    STATS_IN_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                    given.pieces.push(piece);
+                }
+                None => {
+                    for &(start, count) in &runs {
+                        given.runs.push((index, start, count));
+                    }
+                }
             }
             STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
             STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -623,7 +669,8 @@ impl Tiled {
     /// The bytes of the tiles it has now.
     pub(crate) fn given_bytes(&self) -> u64 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        given.runs.iter().map(|run| u64::from(run.2) * TILE).sum()
+        given.runs.iter().map(|run| u64::from(run.2) * TILE).sum::<u64>()
+            + given.pieces.iter().map(crate::pool::TilePiece::bytes).sum::<u64>()
     }
 }
 
@@ -639,6 +686,8 @@ impl Drop for Tiled {
         for (index, runs) in by_heap {
             give_back(index, &runs);
         }
+        bytes += given.pieces.iter().map(crate::pool::TilePiece::bytes).sum::<u64>();
+        given.pieces.clear();
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(self.full, Ordering::Relaxed);
         STATS[2].fetch_sub(bytes, Ordering::Relaxed);
@@ -697,7 +746,7 @@ pub(crate) fn status() {
          {} MB of the card not allocated for levels the title does not hold ({} MB if every level had memory); \
          the pool's heaps {} MB ({} given back to the card so far); since the line before: {} calls of \
          UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; {} uploads left a held \
-         level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
+         level without memory (no room on the card, or no heap), {} uploads were recorded again for one;          {} levels given tiles cut from the blocks of textures (VICTORY_TILES_IN_BLOCKS)",
         s[0],
         s[4],
         s[2] >> 20,
@@ -712,6 +761,7 @@ pub(crate) fn status() {
         s[7],
         s[9],
         s[10],
+        STATS_IN_BLOCKS.load(Ordering::Relaxed),
     );
 }
 
@@ -1564,6 +1614,7 @@ void look() {
                 levels: vec![false, false],
                 packed: false,
                 runs: Vec::new(),
+                pieces: Vec::new(),
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
