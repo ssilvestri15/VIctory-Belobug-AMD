@@ -140,8 +140,36 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    /// The place for `len` bytes at a multiple of `align` in the smallest
+    /// free range that holds them (best fit; the lowest of equal ones):
+    /// the larger ranges stay whole for the larger textures.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let (_, start, size, at) = self.best(len, align)?;
+        self.0.remove(&start);
+        if at > start {
+            self.0.insert(start, at - start);
+        }
+        if at + len < start + size {
+            self.0.insert(at + len, start + size - at - len);
+        }
+        Some(at)
+    }
+
+    /// The smallest free range that holds `len` bytes at a multiple of
+    /// `align`: its size, start, the range's size and where they would go.
+    fn best(&self, len: u64, align: u64) -> Option<(u64, u64, u64, u64)> {
+        self.0
+            .iter()
+            .filter_map(|(&start, &size)| {
+                let at = start.next_multiple_of(align);
+                (at + len <= start + size).then_some((size, start, size, at))
+            })
+            .min()
+    }
+
+    /// The lowest place for `len` bytes at a multiple of `align` (first
+    /// fit, as before: `VICTORY_POOL_BEST_FIT=0`).
+    fn take_first(&mut self, len: u64, align: u64) -> Option<u64> {
         let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
@@ -154,6 +182,33 @@ impl Ranges {
             self.0.insert(at + len, start + size - at - len);
         }
         Some(at)
+    }
+
+    /// The lowest free run of whole `unit`s (at a multiple of `unit`):
+    /// up to `most` bytes of it, taken (where it starts, the bytes).
+    fn take_upto(&mut self, most: u64, unit: u64) -> Option<(u64, u64)> {
+        // The smallest free run first: holes are filled before long runs
+        // are cut.
+        let (_, start, size, at, got) = self
+            .0
+            .iter()
+            .filter_map(|(&start, &size)| {
+                let at = start.next_multiple_of(unit);
+                let room = (start + size).saturating_sub(at) / unit * unit;
+                (room > 0).then(|| (room, start, size, at, room.min(most / unit * unit)))
+            })
+            .min()?;
+        if got == 0 {
+            return None;
+        }
+        self.0.remove(&start);
+        if at > start {
+            self.0.insert(start, at - start);
+        }
+        if at + got < start + size {
+            self.0.insert(at + got, start + size - at - got);
+        }
+        Some((at, got))
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -242,14 +297,32 @@ impl<B: Clone> Pool<B> {
         if fullest_first() {
             // The fullest block with room first: the emptier ones are left
             // to empty, and go back to the card whole.
-            let mut order: Vec<(u64, usize)> = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free_bytes >= len).map(|b| (b.free_bytes, i)))
-                .collect();
-            order.sort_unstable();
-            found = order.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            if best_fit() {
+                // The smallest free range that holds it in any block (best
+                // fit), blocks less than a quarter full last (they are left
+                // to empty), then the fullest.
+                let pick = self
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| {
+                        let b = b.as_ref().filter(|b| ripe.is(b) && b.free_bytes >= len)?;
+                        let (hole, ..) = b.free.best(len, align)?;
+                        Some(((b.free_bytes * 4 > BLOCK * 3, hole, b.free_bytes), i))
+                    })
+                    .min()
+                    .map(|(_, i)| i);
+                found = pick.and_then(|i| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            } else {
+                let mut order: Vec<(u64, usize)> = self
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free_bytes >= len).map(|b| (b.free_bytes, i)))
+                    .collect();
+                order.sort_unstable();
+                found = order.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take_first(len, align)?)));
+            }
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
@@ -345,6 +418,53 @@ impl<B: Clone> Pool<B> {
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), free_bytes: BLOCK, used_to: 0, made, since: crate::host::now_ms() });
         i
+    }
+
+    /// `len` bytes of whole `unit`s from the free room of blocks there
+    /// already, in as many pieces as it takes: the fullest blocks first,
+    /// blocks less than a quarter full last (they are left to empty). All
+    /// or nothing.
+    fn take_scattered(&mut self, len: u64, unit: u64, now: u64, ripe: Ripe) -> Option<Vec<(Piece, B)>> {
+        if len == 0 {
+            return None;
+        }
+        self.rested(now);
+        let mut order: Vec<(bool, u64, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let b = b.as_ref().filter(|b| ripe.is(b) && b.free_bytes >= unit)?;
+                Some((b.free_bytes * 4 > BLOCK * 3, b.free_bytes, i))
+            })
+            .collect();
+        order.sort_unstable();
+        let mut taken: Vec<(Piece, B)> = Vec::new();
+        let mut left = len;
+        for (_, _, i) in order {
+            if left == 0 {
+                break;
+            }
+            let Some(block) = self.blocks[i].as_mut() else { continue };
+            while left > 0 {
+                let Some((start, got)) = block.free.take_upto(left, unit) else { break };
+                block.free_bytes = block.free_bytes.saturating_sub(got);
+                block.used_to = block.used_to.max(start + got);
+                taken.push((Piece { block: i, start, len: got }, block.memory.clone()));
+                left -= got;
+            }
+        }
+        if left > 0 {
+            // Not enough: all of it back at once (nothing was told the card).
+            for (piece, _) in taken {
+                if let Some(block) = self.blocks.get_mut(piece.block).and_then(Option::as_mut) {
+                    block.free.give(piece.start, piece.len);
+                    block.free_bytes += piece.len;
+                }
+            }
+            return None;
+        }
+        Some(taken)
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
@@ -451,6 +571,37 @@ pub(crate) fn tiles(bytes: u64) -> Option<(ID3D12Heap, u64, TilePiece)> {
     Some((heap, piece.start, TilePiece(piece)))
 }
 
+/// As [`tiles`], in as many runs of blocks there already as it takes, the
+/// fullest blocks first (a texture's tiles need not lie together: the
+/// card's tile mappings say where each is). `None` as for [`tiles`], or if
+/// the blocks do not have that much free room in all.
+pub(crate) fn tiles_scattered(bytes: u64) -> Option<Vec<(ID3D12Heap, u64, TilePiece)>> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !on() || !*ON.get_or_init(|| std::env::var_os("VICTORY_TILES_IN_BLOCKS").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    let pieces = lock(&TEXTURES).take_scattered(bytes, 64 << 10, now(), Ripe::now())?;
+    Some(
+        pieces
+            .into_iter()
+            .map(|(piece, heap)| {
+                HELD.fetch_add(piece.len, Ordering::Relaxed);
+                (heap, piece.start, TilePiece(piece))
+            })
+            .collect(),
+    )
+}
+
+/// Whether a piece goes to the smallest free range that holds it, in any
+/// block (best fit; `VICTORY_POOL_BEST_FIT=0`: the fullest block's lowest
+/// range that holds it, as before). First fit cut the long free ranges for
+/// small textures, and a block's free room ended up in pieces too small
+/// for the next large one: 1.4 GB free inside 55 blocks (run 263).
+fn best_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_BEST_FIT").is_none_or(|v| v != "0"))
+}
+
 /// Whether a piece goes to the fullest block with room for it
 /// (`VICTORY_POOL_FULLEST=0`: the first, as before). First fit spread the
 /// textures over every block: 1.7 GB free inside 53 blocks of 64 MB, 23 of
@@ -474,13 +625,19 @@ pub(crate) fn in_block(raw: usize) -> bool {
 /// quarter full: one to let go first when the card is short, so that its
 /// block empties and goes back whole (`VICTORY_POOL_FULLEST=0`: never).
 pub(crate) fn in_sparse_block(raw: usize) -> bool {
+    in_block_fuller_than_not(raw, 1)
+}
+
+/// Whether the texture at `raw` lies in a block of textures less than
+/// `quarters` quarters full (`VICTORY_POOL_FULLEST=0`: never).
+pub(crate) fn in_block_fuller_than_not(raw: usize, quarters: u64) -> bool {
     if !fullest_first() {
         return false;
     }
     let Some(i) = BLOCK_OF.lock().unwrap_or_else(|e| e.into_inner()).get(&raw).copied() else {
         return false;
     };
-    lock(&TEXTURES).blocks.get(i).and_then(Option::as_ref).is_some_and(|b| b.free_bytes * 4 > BLOCK * 3)
+    lock(&TEXTURES).blocks.get(i).and_then(Option::as_ref).is_some_and(|b| b.free_bytes * 4 > BLOCK * (4 - quarters.min(4)))
 }
 
 /// For the memory line: of the blocks of textures, how many, how many hold

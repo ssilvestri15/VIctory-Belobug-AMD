@@ -123,6 +123,16 @@ pub(crate) fn floor() -> u64 {
     *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
 }
 
+/// Whether a level's tiles may come from several runs of the blocks of
+/// textures (`VICTORY_TILES_SCATTERED=0`: one run, as before). One run had
+/// to be found whole: with 1.4 GB free inside 55 blocks in pieces (run
+/// 263), levels took the first block with such a run, the emptier blocks
+/// among them, which then never emptied.
+fn scattered() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_SCATTERED").is_none_or(|v| v != "0"))
+}
+
 /// The bytes of the tiles given to textures now: the card's memory they
 /// hold (`resource.rs` `room` counts it with the other host copies).
 pub(crate) fn given_total() -> u64 {
@@ -257,6 +267,9 @@ struct Given {
 pub(crate) struct Tiled {
     /// Tiles of each level that has tiles of its own (level 0 first).
     standard: Vec<u32>,
+    /// The width and height in tiles of each of those levels: where its
+    /// `k`th tile is, for a mapping that starts there.
+    shapes: Vec<(u32, u32)>,
     /// The tiles of the levels the card packs together (0: there are none);
     /// they are the levels from `standard.len()` on.
     packed: u32,
@@ -331,6 +344,8 @@ impl Tiled {
             return None;
         }
         let mut standard = Vec::with_capacity(standard_levels as usize);
+        let shapes: Vec<(u32, u32)> =
+            tilings[..standard_levels as usize].iter().map(|t| (t.WidthInTiles, u32::from(t.HeightInTiles))).collect();
         for tiling in &tilings[..standard_levels as usize] {
             let tiles = tiling
                 .WidthInTiles
@@ -360,6 +375,7 @@ impl Tiled {
                 pieces: Vec::new(),
             }),
             standard,
+            shapes,
             packed: packed_tiles,
             levels,
             full,
@@ -560,8 +576,61 @@ impl Tiled {
             wanted.push((first_packed, self.packed, None));
         }
         for (subresource, tiles, level) in wanted {
-            // First from the free room of the blocks of textures, then from
+            // First from the free room of the blocks of textures, in as many
+            // runs as it takes (the fullest blocks first), each run mapped
+            // from the level's tile where the one before ended; then from
             // heaps of tiles of our own.
+            // (Not more than a heap of our own holds: the same bound as `take`.)
+            if scattered()
+                && tiles <= HEAP_TILES
+                && let Some(parts) = crate::pool::tiles_scattered(u64::from(tiles) * TILE)
+            {
+                let began = std::time::Instant::now();
+                let mut k = 0u32;
+                for (heap, start, piece) in parts {
+                    let count = (piece.bytes() / TILE) as u32;
+                    let at = match level {
+                        Some(level) => {
+                            let (w, h) = self.shapes[level];
+                            let (w, h) = (w.max(1), h.max(1));
+                            D3D12_TILED_RESOURCE_COORDINATE { X: k % w, Y: k / w % h, Z: k / (w * h), Subresource: subresource }
+                        }
+                        // The packed levels: their tiles one after the other.
+                        None => D3D12_TILED_RESOURCE_COORDINATE { X: k, Y: 0, Z: 0, Subresource: subresource },
+                    };
+                    let size = D3D12_TILE_REGION_SIZE { NumTiles: count, ..Default::default() };
+                    let (flag, first) = (D3D12_TILE_RANGE_FLAG_NONE, (start / TILE) as u32);
+                    // SAFETY: a live reserved texture and a live heap; one
+                    // region of `count` tiles from the level's `k`th, on one
+                    // range of the heap of that many tiles.
+                    unsafe {
+                        queue.UpdateTileMappings(
+                            texture,
+                            1,
+                            Some(&raw const at),
+                            Some(&raw const size),
+                            &heap,
+                            1,
+                            Some(&raw const flag),
+                            Some(&raw const first),
+                            Some(&raw const count),
+                            D3D12_TILE_MAPPING_FLAG_NONE,
+                        );
+                    }
+                    STATS[6].fetch_add(1, Ordering::Relaxed);
+                    STATS_IN_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                    given.pieces.push(piece);
+                    k += count;
+                }
+                STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                match level {
+                    Some(level) => given.levels[level] = true,
+                    None => given.packed = true,
+                }
+                STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
+                STATS[5].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let (heap, index, runs, piece) = match crate::pool::tiles(u64::from(tiles) * TILE) {
                 Some((heap, start, piece)) => (heap, usize::MAX, vec![((start / TILE) as u32, tiles)], Some(piece)),
                 None => {
@@ -1607,6 +1676,7 @@ void look() {
         let mut tiled = Tiled {
             // Level 0 demands > HEAP_TILES so `take()` fails deterministically.
             standard: vec![HEAP_TILES + 1, 1],
+            shapes: vec![(HEAP_TILES + 1, 1), (1, 1)],
             packed: 0,
             levels: 2,
             full: TILE,

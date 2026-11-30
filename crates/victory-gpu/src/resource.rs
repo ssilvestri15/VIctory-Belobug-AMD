@@ -1817,9 +1817,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
+        // The room inside blocks of textures counts as free only up to the
+        // budget itself: not every texture fits in it (run 261: the card at
+        // 7,450 MB of 7,191, 724 MB of that free inside blocks, room said).
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            used < budget
+                && used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+                    < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1854,7 +1858,64 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    match targets_made(targets, crate::host::now_ms()) {
+        Targets::Made => 0,
+        // Once the world has begun, not more than its last ones come to
+        // (run 260: 961 MB of them at the world's first frames, 1,319 at
+        // the end; 2,111 MB were kept, refusing textures for 90 seconds).
+        Targets::Begun => most.saturating_sub(targets).min(TARGETS_LEFT),
+        Targets::Before => most.saturating_sub(targets),
+    }
+}
+
+/// The room kept for render targets once the world's have begun.
+#[cfg(windows)]
+const TARGETS_LEFT: u64 = 512 << 20;
+
+/// How far the world's render targets are made ([`targets_made`]).
+#[cfg(windows)]
+enum Targets {
+    Before,
+    Begun,
+    Made,
+}
+
+/// How far the world's render targets are made: begun once they grew by
+/// [`TARGETS_GROWTH`] past the first seen, made once they then did not grow
+/// for [`TARGETS_STILL_MS`]. Then no room is kept for them any more: run 259
+/// kept 1,725 to 1,743 MB for minutes after the world's targets (1.3 GB)
+/// were made, the card counted past the texture line with 600 MB of it
+/// free, and no texture got a host copy but in place of one let go.
+#[cfg(windows)]
+fn targets_made(targets: u64, now_ms: u64) -> Targets {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    const TARGETS_GROWTH: u64 = 512 << 20;
+    const TARGETS_STILL_MS: u64 = 15_000;
+    static MADE: AtomicBool = AtomicBool::new(false);
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    static PEAK: AtomicU64 = AtomicU64::new(0);
+    static GREW_MS: AtomicU64 = AtomicU64::new(0);
+    if MADE.load(Relaxed) {
+        return Targets::Made;
+    }
+    if targets == 0 {
+        return Targets::Before;
+    }
+    let _ = FIRST.compare_exchange(0, targets, Relaxed, Relaxed);
+    let grew = targets > PEAK.load(Relaxed);
+    if grew {
+        PEAK.fetch_max(targets, Relaxed);
+        GREW_MS.store(now_ms, Relaxed);
+    }
+    if PEAK.load(Relaxed) < FIRST.load(Relaxed) + TARGETS_GROWTH {
+        return Targets::Before;
+    }
+    if grew || now_ms.saturating_sub(GREW_MS.load(Relaxed)) < TARGETS_STILL_MS {
+        return Targets::Begun;
+    }
+    MADE.store(true, Relaxed);
+    tracing::info!(targets_mb = targets >> 20, "the world's render targets are made: no room kept for them any more");
+    Targets::Made
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2090,8 +2151,15 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
         let [let_go, let_go_mb, again, again_mb, made] = [since[0], since[1] >> 20, since[2], since[3] >> 20, since[4]];
         let walk_ms = began.elapsed().as_millis() as u64;
         let [by_level_n, by_level_mb] = [on_demand[0], on_demand[1] >> 20];
+        // What `room` counts beside the card's use: the room inside blocks
+        // of textures (taken off), and the room kept for buffer copies and
+        // for render targets not made yet (added).
+        let [pool_room_mb, buffers_kept_mb, targets_kept_mb] =
+            [crate::pool::texture_room() >> 20, crate::shadow::card_room_kept() >> 20, targets_room_kept() >> 20];
+        let counted_mb = (used_mb + buffers_kept_mb + targets_kept_mb).saturating_sub(pool_room_mb);
+        let line_mb = budget_mb / 100 * room_percent();
         tracing::info!(
-            "card accounting: room {room}, the card {used_mb} MB in use of a budget of {budget_mb} MB; host copies of textures the title \
+            "card accounting: room {room} (counted {counted_mb} MB against {line_mb}: room inside blocks of textures              {pool_room_mb} MB taken off, {buffers_kept_mb} MB kept for buffer copies and {targets_kept_mb} MB for render targets added),              the card {used_mb} MB in use of a budget of {budget_mb} MB; host copies of textures the title \
              fills: {copies_n} alive {copies_mb} MB, of which {unmapped_mb} MB are levels whose title memory is not mapped ({partly} copies \
              with such a level, {largest} of them the largest level, {nothing} with no level mapped; {unknown} without a console layout, not \
              asked); title textures without a host copy: {without_never} never had one, {without_gone} had one let go; due slots: \
@@ -2158,18 +2226,32 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            let counted = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            let (idle_ms, most) = crate::host::vram_keep(budget, counted);
+            // Past the budget itself, as much goes as brings the card back to
+            // 97 % of it, whatever the room inside blocks of textures (run
+            // 262: 7,252 MB of 7,191 in use, counted 5,750 with 1,509 MB of
+            // that room, and nothing went).
+            let over = used.saturating_sub(budget / 100 * 97);
+            if used > budget && over > 0 {
+                (idle_ms.min(3_000), if most == u64::MAX { over } else { most.max(over) })
+            } else {
+                (idle_ms, most)
+            }
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     // Copies about to be let go for room: first those in nearly empty
     // blocks move out, so whole blocks go back (run 257: past 85% of the
     // budget, never past it, 20,000 went and none moved).
-    if most != u64::MAX {
-        compact_sparse();
+    // Past the budget itself, blocks up to half full are emptied too (run
+    // 261: 7,450 MB of 7,191 in use, 724 MB of it free inside 64 blocks,
+    // only 4 of them less than a quarter full).
+    let past = memory.is_some_and(|[budget, used, ..]| budget > 0 && used > budget);
+    if most != u64::MAX || past {
+        compact_sparse(if past { 2 } else { 1 });
     }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
@@ -2301,7 +2383,7 @@ pub(crate) static COMPACTED: [std::sync::atomic::AtomicU64; 2] = [const { std::s
 /// (base 0, not made level by level): those are the ones whose slots are
 /// made again after the upload.
 #[cfg(windows)]
-fn compact_sparse() {
+fn compact_sparse(quarters: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const MOST: u64 = 32 << 20;
     if !compact_on() {
@@ -2326,7 +2408,7 @@ fn compact_sparse() {
             let fit = made.as_ref().is_some_and(|(host, _)| {
                 host.base == 0
                     && host.tiled.is_none()
-                    && crate::pool::in_sparse_block(windows::core::Interface::as_raw(&host.texture) as usize)
+                    && crate::pool::in_block_fuller_than_not(windows::core::Interface::as_raw(&host.texture) as usize, quarters)
             });
             if !fit {
                 continue;
