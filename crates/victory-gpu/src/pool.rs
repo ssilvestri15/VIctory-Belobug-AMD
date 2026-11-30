@@ -486,6 +486,7 @@ pub(crate) fn in_sparse_block(raw: usize) -> bool {
 /// For the memory line: of the blocks of textures, how many, how many hold
 /// nothing, the free bytes in the others, the bytes of pieces resting, and
 /// how many of the others are less than a quarter full.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn occupancy() -> [u64; 5] {
     let pool = lock(&TEXTURES);
     let mut out = [0u64; 5];

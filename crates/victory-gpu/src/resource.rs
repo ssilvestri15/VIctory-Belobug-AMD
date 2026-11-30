@@ -2165,6 +2165,12 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Copies about to be let go for room: first those in nearly empty
+    // blocks move out, so whole blocks go back (run 257: past 85% of the
+    // budget, never past it, 20,000 went and none moved).
+    if most != u64::MAX {
+        compact_sparse();
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2264,6 +2270,84 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+/// Whether host copies are moved out of nearly empty blocks of textures
+/// when copies are about to be let go for room (on unless `VICTORY_POOL_COMPACT=0`).
+#[cfg(windows)]
+fn compact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COMPACT").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: host copies moved out of nearly empty blocks, and
+/// their bytes.
+#[cfg(windows)]
+pub(crate) static COMPACTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Moves host copies of textures out of blocks of textures less than a
+/// quarter full, a few each look, when copies are about to be let go for room (`crate::host::vram_keep`): a
+/// block goes back to the card only once nothing is in it, and one texture
+/// kept it (run 255: 67 blocks, 2,354 MB free inside them, 33 of them less
+/// than a quarter full, the card 330 MB past its budget).
+///
+/// The move is the one a copy with more levels makes ([`want_level`]): the
+/// old copy waits in [`REPLACED`] (and the slots that show it hold it), the
+/// new one is made at once in the fullest block it fits and filled by the
+/// next texture pass (the texture's slots made due), and the slots are made
+/// from it once that upload has run (`crate::descriptor::host::levels_changed_after`).
+/// So no slot ever shows a copy not yet filled. Only copies with every level
+/// (base 0, not made level by level): those are the ones whose slots are
+/// made again after the upload.
+#[cfg(windows)]
+fn compact_sparse() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MOST: u64 = 32 << 20;
+    if !compact_on() {
+        return;
+    }
+    // Under the table's lock, as in `let_go_idle`: no texture is freed
+    // while it is looked at (`hosted` does not take that lock).
+    let all = textures();
+    let mut moved = 0u64;
+    for &at in all.iter() {
+        if moved >= MOST {
+            break;
+        }
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock held here (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let old = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let fit = made.as_ref().is_some_and(|(host, _)| {
+                host.base == 0
+                    && host.tiled.is_none()
+                    && crate::pool::in_sparse_block(windows::core::Interface::as_raw(&host.texture) as usize)
+            });
+            if !fit {
+                continue;
+            }
+            crate::texture::unstage(at as This);
+            r.host.grown.store(true, Relaxed);
+            made.take()
+        };
+        let Some(old) = old else { continue };
+        let bytes = old.0.bytes;
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        // The new copy now, in the fullest block it fits.
+        if hosted(at as This, true).is_none() {
+            continue;
+        }
+        if let Some(f) = footprint(&r.desc) {
+            crate::descriptor::host::remapped(r.data() as usize, f.size as usize);
+        }
+        COMPACTED[0].fetch_add(1, Relaxed);
+        COMPACTED[1].fetch_add(bytes, Relaxed);
+        moved += bytes;
     }
 }
 

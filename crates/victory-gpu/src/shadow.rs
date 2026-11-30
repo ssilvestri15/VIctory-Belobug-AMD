@@ -5533,24 +5533,31 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
-/// unless `VICTORY_WINDOW_KB` names a smaller power of two (64 at least).
+/// The grid the windows of asks with a length are cut on, in bytes:
+/// [`DEFAULT_WINDOW_KB`] unless `VICTORY_WINDOW_KB` names another power of
+/// two from 64 to 4096.
 /// A window is the PC's memory, all of it, however little of it is read:
 /// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
 /// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end, and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+/// The same memory asked for with different ranges may then lie in more
+/// than one window.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+        grid(Some(kb.unwrap_or(DEFAULT_WINDOW_KB)))
     })
 }
+
+/// The grid unless `VICTORY_WINDOW_KB` says otherwise: 256 KiB. On the
+/// 4 MiB grid the windows held 3,236 MB of the card at the prison window
+/// (run 253), over the budget, so that textures picked by index waited
+/// up to 2,754 frames for room; at 256 KiB 2,454 MB and the oldest due slot
+/// was written 8 frames before (run 254), with no more time spent copying.
+const DEFAULT_WINDOW_KB: u64 = 256;
 
 /// The window grid in bytes for a setting in KiB: a power of two from
 /// 64 KiB to 4 MiB, 4 MiB for anything else.

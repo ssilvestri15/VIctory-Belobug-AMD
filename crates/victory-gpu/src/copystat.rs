@@ -900,8 +900,9 @@ fn log_memory() {
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
         let o = crate::pool::occupancy();
         tracing::info!(
-            "memory in blocks, how full: {} blocks of textures, {} of them empty; {:.0} MB free inside the others              ({} of them less than a quarter full); {:.0} MB of pieces resting before reuse",
-            o[0], o[1], o[2] as f64 / (1 << 20) as f64, o[4], o[3] as f64 / (1 << 20) as f64
+            "memory in blocks, how full: {} blocks of textures, {} of them empty; {:.0} MB free inside the others              ({} of them less than a quarter full); {:.0} MB of pieces resting before reuse; moved out of nearly empty blocks (VICTORY_POOL_COMPACT, 0 turns it off): {} copies {:.0} MB",
+            o[0], o[1], o[2] as f64 / (1 << 20) as f64, o[4], o[3] as f64 / (1 << 20) as f64,
+            crate::resource::COMPACTED[0].load(Relaxed), crate::resource::COMPACTED[1].load(Relaxed) as f64 / (1 << 20) as f64
         );
     }
     let targets = crate::resource::targets_census();
