@@ -98,7 +98,11 @@ fn join(ops: impl IntoIterator<Item = String>) -> String {
 
 fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
     let mut out = String::new();
+    if let Fields::Trace { address, shifted, wants, ray, commit, .. } = fields {
+        return format!("s[{address}:{}]{} wants s{wants} ray {ray:?} commit {commit:?}", address + 1, if *shifted { " <<8" } else { " -48" });
+    }
     match fields {
+        Fields::Trace { .. } => {}
         Fields::Sop { dst, src, imm } => {
             let regs = join(dst.iter().chain(src).map(|o| o.to_string()));
             out = match (name, imm) {

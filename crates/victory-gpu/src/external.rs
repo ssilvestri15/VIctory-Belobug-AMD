@@ -43,6 +43,34 @@ impl Recording<'_> {
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
     }
+
+    /// The host address of `[address, address + len)` of a title buffer,
+    /// its host copy brought up to date before this list runs (as a root
+    /// view's); `None` outside one title buffer.
+    pub fn title_buffer(&self, address: u64, len: u64) -> Option<u64> {
+        let shadow = crate::shadow::find(address, 1)?;
+        if shadow.left(address) < len {
+            return None;
+        }
+        shadow.refresh(self.0, address, len);
+        Some(shadow.gpu(address))
+    }
+
+    /// The host address of `[address, address + len)` of a title buffer as
+    /// the card holds it, not brought up from the CPU's copy (for what the
+    /// card itself wrote there); `None` outside one title buffer.
+    pub fn title_buffer_on_card(&self, address: u64, len: u64) -> Option<u64> {
+        let shadow = crate::shadow::find(address, 1)?;
+        if shadow.left(address) < len {
+            return None;
+        }
+        Some(shadow.gpu(address))
+    }
+
+    /// Keeps `object` alive until this list has run and is reset.
+    pub fn keep(&self, object: &impl windows::core::Interface) {
+        self.0.keep(object);
+    }
 }
 
 /// The producer recorded its output on the host's command list.

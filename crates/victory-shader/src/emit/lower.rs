@@ -25,6 +25,11 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// A traversal loop replaced by a host ray query, a child module so it
+/// shares the emitter's state.
+#[path = "rayquery.rs"]
+pub(super) mod rayquery;
+
 /// Format loads that move 16-bit halves without the d16 form, a child
 /// module so it shares the emitter's state.
 #[path = "halves.rs"]
@@ -5954,6 +5959,7 @@ impl<'a> Lower<'a> {
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
+            Fields::Trace { .. } => return self.trace(inst, b, i).map_err(|why| unsupported(offset, why)),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV

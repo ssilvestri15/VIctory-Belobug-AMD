@@ -131,6 +131,9 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    if crate::trace::on() {
+        list = crate::trace::substitute(list, wave64);
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -1670,6 +1673,24 @@ fn effects(
         Fields::Exp { src, .. } => {
             for s in src.iter().flatten() {
                 regs(s, &mut r)?;
+            }
+        }
+        // A traversal loop replaced by a ray query: the ray, the
+        // structure's address, the lanes that ask; the hit's registers
+        // (read too: lanes without a hit keep theirs).
+        Fields::Trace { address, wants, ray, commit, per_lane, .. } => {
+            r.extend(ray[1..8].iter().map(|&v| Reg::V(v)));
+            if *per_lane {
+                r.push(Reg::V(*address));
+            } else {
+                r.extend([Reg::S(*address), Reg::S(address + 1)]);
+            }
+            if *wants != 0 {
+                r.extend(mask(*wants));
+            }
+            for &(d, _) in commit {
+                r.push(Reg::V(d));
+                w.push(Reg::V(d));
             }
         }
     }

@@ -150,6 +150,16 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_in_slots() {
             bytes.extend_from_slice(b"VICTORY_CBV_SLOTS=1");
         }
+        // Traversal loops replaced by host ray queries (`VICTORY_RAYQUERY=1`).
+        if victory_shader::trace::on() {
+            bytes.extend_from_slice(b"VICTORY_RAYQUERY=1 v8: per-lane occlusion loops, sources only");
+            if std::env::var("VICTORY_RAYQUERY_INPLACE").is_ok_and(|v| v == "1") {
+                bytes.extend_from_slice(b"VICTORY_RAYQUERY_INPLACE=1");
+            }
+            if victory_shader::emit::stats_on() {
+                bytes.extend_from_slice(b"VICTORY_RAYQUERY_STATS=1");
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

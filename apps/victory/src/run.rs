@@ -205,8 +205,12 @@ pub fn run(
     // generation is on (bound as before otherwise).
     #[cfg(windows)]
     let interposed = victory_hle::modules::fidelityfx_dlss::Interpose { inner: &with_dlls };
+    // The title's ray-tracing structure builder calls, written down on the
+    // way (VICTORY_BVH_SPY=1; bound as before otherwise).
     #[cfg(windows)]
-    show(&exe_name, image.bind_imports(&interposed, policy)?);
+    let spied = victory_hle::modules::bvh_spy::Spy { inner: &interposed };
+    #[cfg(windows)]
+    show(&exe_name, image.bind_imports(&spied, policy)?);
     #[cfg(not(windows))]
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {

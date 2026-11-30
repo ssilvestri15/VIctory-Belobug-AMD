@@ -46,6 +46,10 @@ pub enum Encoding {
     Flat,
     Global,
     Scratch,
+    /// Not the console's: one of the title's ray traversal loops, replaced
+    /// whole by a host ray query (`crate::trace`). Its words are the loop's
+    /// registers ([`crate::trace::Loop::words`]), padded to the loop's length.
+    Trace,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +308,7 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
 fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
     use opcodes as t;
     let (table, op) = match encoding {
+        Encoding::Trace => return Some("victory_trace"),
         Encoding::Sop2 => (t::SOP2, opcode),
         Encoding::Sopk => (t::SOPK, opcode),
         Encoding::Sop1 => (t::SOP1, opcode),

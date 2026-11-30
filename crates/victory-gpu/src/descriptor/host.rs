@@ -1535,6 +1535,78 @@ pub(crate) fn slot_story(slot: u32) -> String {
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 
+/// A view in a slot kept for the host's ray tracing (`rtx_write`): a
+/// ray-tracing structure at a GPU address, or a raw view of a buffer of so
+/// many dwords.
+#[derive(Clone)]
+pub enum RtxDesc {
+    Structure(u64),
+    Raw(ID3D12Resource, u32),
+    RawUav(ID3D12Resource, u32),
+}
+
+/// The host view heaps alive (by their spans), their CPU start and slot
+/// size; and the views written to the kept slots, to give heaps made later.
+static RTX_HEAPS: Mutex<Vec<(std::sync::Weak<Mutex<Spans>>, usize, u32)>> = Mutex::new(Vec::new());
+static RTX_DESCS: Mutex<Vec<(u32, RtxDesc)>> = Mutex::new(Vec::new());
+
+fn rtx_write_one(cpu: usize, step: u32, slot: u32, desc: &RtxDesc) {
+    let Some(host) = host() else { return };
+    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + slot as usize * step as usize };
+    match desc {
+        RtxDesc::Structure(gpu) => {
+            let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: *gpu },
+                },
+            };
+            // SAFETY: a live heap's slot; a structure view names no resource.
+            unsafe { host.device.CreateShaderResourceView(None, Some(&d), at) };
+        }
+        RtxDesc::RawUav(buffer, dwords) => {
+            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: *dwords, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+                },
+            };
+            // SAFETY: a live heap's slot and buffer.
+            unsafe { host.device.CreateUnorderedAccessView(buffer, None, Some(&d), at) };
+        }
+        RtxDesc::Raw(buffer, dwords) => {
+            let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: *dwords, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            };
+            // SAFETY: a live heap's slot and buffer.
+            unsafe { host.device.CreateShaderResourceView(buffer, Some(&d), at) };
+        }
+    }
+}
+
+/// Writes `desc` to slot `slot` of every host view heap, and of those made
+/// later (the slots kept below the null slot for the host's ray tracing).
+pub fn rtx_write(slot: u32, desc: RtxDesc) {
+    let heaps = RTX_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    for (alive, cpu, step) in heaps.iter() {
+        // Held while written: the heap lives as long as its spans.
+        if let Some(_held) = alive.upgrade() {
+            rtx_write_one(*cpu, *step, slot, &desc);
+        }
+    }
+    let mut descs = RTX_DESCS.lock().unwrap_or_else(|e| e.into_inner());
+    descs.retain(|d| d.0 != slot);
+    descs.push((slot, desc));
+}
+
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
@@ -1718,6 +1790,10 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
+            // Slots below the null slot kept for the host's ray-tracing
+            // structures (`VICTORY_RAYQUERY=1`, `rtx_write`).
+            let reserved = if victory_shader::trace::on() { victory_shader::emit::RTX_SLOTS } else { 0 };
+            let null = null - reserved;
             let fitted = if count + extra <= null {
                 count
             } else {
@@ -1819,6 +1895,14 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if !sampler && victory_shader::trace::on() {
+            let mut heaps = RTX_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|h| h.0.strong_count() > 0);
+            heaps.push((std::sync::Arc::downgrade(&h.placed), h.cpu, h.step));
+            for (slot, desc) in RTX_DESCS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                rtx_write_one(h.cpu, h.step, *slot, desc);
+            }
+        }
         Some(h)
     }
 

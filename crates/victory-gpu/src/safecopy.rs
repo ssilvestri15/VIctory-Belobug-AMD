@@ -395,7 +395,7 @@ pub(crate) fn on() -> bool {
 /// # Safety
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
-pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+pub unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_copy(dst, src, len) != 0 }

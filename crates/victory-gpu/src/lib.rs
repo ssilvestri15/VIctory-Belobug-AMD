@@ -84,8 +84,10 @@ mod residency;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
-mod safecopy;
+pub mod safecopy;
 #[cfg(windows)]
+#[cfg(windows)]
+pub mod rtx;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
