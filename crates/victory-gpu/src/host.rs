@@ -773,15 +773,17 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !(trail_on() || dred_any()) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
-    }
+    ONCE.call_once(|| {
+        tracing::error!("when the host device went: {}", removal_context());
+        if dred_any() {
+            let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
+            tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        }
+    });
 }
 
 /// Time spent in submissions since the last frame-rate line, in
