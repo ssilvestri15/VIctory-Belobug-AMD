@@ -2423,7 +2423,11 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    #[cfg(feature = "diagnostics")]
+    let by = crate::watch::FINE_BY.with(|b| b.replace("a shadow's merge"));
     crate::watch::landing(at, title.len());
+    #[cfg(feature = "diagnostics")]
+    crate::watch::FINE_BY.with(|b| b.set(by));
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
         return merged.len();
