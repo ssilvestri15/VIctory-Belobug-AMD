@@ -124,13 +124,16 @@ pub(crate) fn floor() -> u64 {
 }
 
 /// Whether a level's tiles may come from several runs of the blocks of
-/// textures (`VICTORY_TILES_SCATTERED=0`: one run, as before). One run had
-/// to be found whole: with 1.4 GB free inside 55 blocks in pieces (run
-/// 263), levels took the first block with such a run, the emptier blocks
-/// among them, which then never emptied.
+/// textures (`VICTORY_TILES_SCATTERED=1`; off: one run). One run has to be
+/// found whole: with 1.4 GB free inside 55 blocks in pieces (run 263),
+/// levels took the first block with such a run, the emptier blocks among
+/// them, which then never emptied. Off by default: the card hung
+/// (0x887A0006, while the world loaded, no page fault) in 3 of 19 runs
+/// with it (267, 275, 282) and in none of 5 without (283-287); blocks are
+/// now emptied whole near the budget (`crate::pool::drain`) instead.
 fn scattered() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_SCATTERED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_SCATTERED").is_some_and(|v| v == "1"))
 }
 
 /// The bytes of the tiles given to textures now: the card's memory they
@@ -733,6 +736,23 @@ impl Tiled {
     /// A bit for every level of the texture.
     pub(crate) fn every_level(&self) -> u32 {
         if self.levels >= 32 { u32::MAX } else { (1 << self.levels) - 1 }
+    }
+
+    /// Whether some of its tiles lie in a block of textures less than
+    /// `quarters` quarters full (`crate::resource` compaction: such tiles
+    /// keep a nearly empty block from going back; run 279 had 28 of 54
+    /// blocks less than a quarter full, none empty, after 1.2 GB of other
+    /// copies had moved out).
+    pub(crate) fn in_block_fuller_than_not(&self, quarters: u64) -> bool {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.pieces.iter().any(|p| p.in_block_fuller_than_not(quarters))
+    }
+
+    /// Whether some of its tiles lie in a block being emptied
+    /// (`crate::pool::drain`).
+    pub(crate) fn in_draining_block(&self) -> bool {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.pieces.iter().any(crate::pool::TilePiece::in_draining_block)
     }
 
     /// The bytes of the tiles it has now.

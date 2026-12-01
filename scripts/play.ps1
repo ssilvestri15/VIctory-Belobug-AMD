@@ -1,4 +1,4 @@
-# Starts the title with the settings this fork is played with (README.md, "How to run it").
+﻿# Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
@@ -6,7 +6,9 @@
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -Console      series-x or series-s (the Series S profile: 1080p output, less video memory)
-# -FrameGen     NVIDIA DLSS Frame Generation, 2x (with DLSS; RTX 40 and later): video memory is kept for it
+# -NoFrameGen   without NVIDIA DLSS Frame Generation (on by default with DLSS, RTX 40 and later: 2x the frames
+#               shown, 20-24 a second on an RTX 4060 Laptop where ~10 are rendered, runs 289-292)
+# -FrameGen     (kept for older command lines: frame generation is on by default)
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -14,6 +16,7 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [switch]$FrameGen,
+    [switch]$NoFrameGen,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [ValidateSet('series-x', 'series-s')][string]$Console,
@@ -44,6 +47,17 @@ if ($Safe) {
     $settings.VICTORY_SYNC_IN_PLACE = '1'; $settings.VICTORY_SYNC_FINE = '1'; $settings.VICTORY_SPANS_QUICK = '1'
     $settings.VICTORY_TEXTURE_POOL = '1'; $settings.VICTORY_RIPE_BLOCKS = '0'; $settings.VICTORY_TEXTURE_STAGE_MS = '16'
     $settings.VICTORY_POOL_SMALL = '0'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    # Textures picked by index: up to 93 % of the card's budget (blocks emptied whole near it keep the card
+    # under it: runs 289-292 at 6.8-6.9 GB of 7.19), 128 ms and 256 MB a frame for the texture pass (16 ms
+    # left faces' textures seconds late at each new shot). Uploads ahead of the lists keep their two threads:
+    # with four the waitress's face came out as confetti for a whole scene in 2 runs of 7 (288, 293).
+    $settings.VICTORY_TEXTURE_ROOM_PERCENT = '93'; $settings.VICTORY_TEXTURE_STAGE_MS = '128'
+    $settings.VICTORY_TEXTURE_STAGE_MB = '256'
+    # Constant buffers read by shaders in place through raw views of 64 KiB (runs 152-159: ~5-10 ms), and
+    # what shaders write into the skinning rings, the 45 MB buffer and the page pool not brought back to
+    # title memory (the title does not read it there: runs 159-162, picture the same, copy-back 23 -> 1 MB).
+    $settings.VICTORY_CBV_SLOTS = '1'; $settings.VICTORY_CBV_SLOTS_WIDE = '1'; $settings.VICTORY_PIPELINE_BOOK = '1'
+    $settings.VICTORY_NO_BACK = '16fc640000+3200000,16ff840000+1900000,960710000+2d00000,963410000+5265c0,1600000000+200000000'
     # Renderer ports 1, 2, 5 and 7: the title's 32-bit graphics heap, its descriptor records and its
     # constant buffers read by the card in place (runs 93-109 had them: 100-250 ms a frame in the opening
     # cutscene; runs 111-112 without: 300-1,600 ms).
@@ -63,9 +77,9 @@ if ($Safe) {
         $settings.VICTORY_STREAMLINE_DIR = $sl
         # Frame generation takes some hundreds of MB of the card: textures and windows leave it room
         # (run 69 without: 7.2 GB of a 7.19 GB budget, DLSS refused for want of memory).
-        if ($FrameGen) {
+        if (-not $NoFrameGen) {
             $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '2'
-            $settings.VICTORY_TEXTURE_ROOM_PERCENT = '80'; $settings.VICTORY_WINDOWS_ROOM_PERCENT = '75'
+            $settings.VICTORY_WINDOWS_ROOM_PERCENT = '75'
         }
     } elseif (-not $Fsr4K) { $settings.VICTORY_UPSCALER = '6' }
 }

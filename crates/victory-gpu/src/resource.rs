@@ -1820,10 +1820,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // The room inside blocks of textures counts as free only up to the
         // budget itself: not every texture fits in it (run 261: the card at
         // 7,450 MB of 7,191, 724 MB of that free inside blocks, room said).
+        // The room kept for render targets counts against the budget itself,
+        // not against the texture line: run 277 kept 512 MB for them through
+        // 80 seconds of cutscenes (targets made shot by shot) with the card
+        // at 6.3 GB of 7.19, and faces' textures waited 5 to 25 s (red and
+        // black skin) with 900 MB of the card free.
+        // (Run 278: counted against the budget with the room inside blocks of
+        // textures as used, 300 to 950 MB of it, textures waited up to 97 s.)
         Some([budget, used, ..]) => {
-            used < budget
-                && used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                    < budget / 100 * room_percent()
+            let held = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept();
+            used < budget && held + targets_room_kept() < budget / 100 * 98 && held < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2156,10 +2162,10 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
         // for render targets not made yet (added).
         let [pool_room_mb, buffers_kept_mb, targets_kept_mb] =
             [crate::pool::texture_room() >> 20, crate::shadow::card_room_kept() >> 20, targets_room_kept() >> 20];
-        let counted_mb = (used_mb + buffers_kept_mb + targets_kept_mb).saturating_sub(pool_room_mb);
+        let counted_mb = (used_mb + buffers_kept_mb).saturating_sub(pool_room_mb);
         let line_mb = budget_mb / 100 * room_percent();
         tracing::info!(
-            "card accounting: room {room} (counted {counted_mb} MB against {line_mb}: room inside blocks of textures              {pool_room_mb} MB taken off, {buffers_kept_mb} MB kept for buffer copies and {targets_kept_mb} MB for render targets added),              the card {used_mb} MB in use of a budget of {budget_mb} MB; host copies of textures the title \
+            "card accounting: room {room} (counted {counted_mb} MB against {line_mb}: room inside blocks of textures              {pool_room_mb} MB taken off, {buffers_kept_mb} MB kept for buffer copies added; {targets_kept_mb} MB kept for render targets, against 98% of the budget),              the card {used_mb} MB in use of a budget of {budget_mb} MB; host copies of textures the title \
              fills: {copies_n} alive {copies_mb} MB, of which {unmapped_mb} MB are levels whose title memory is not mapped ({partly} copies \
              with such a level, {largest} of them the largest level, {nothing} with no level mapped; {unknown} without a console layout, not \
              asked); title textures without a host copy: {without_never} never had one, {without_gone} had one let go; due slots: \
@@ -2250,8 +2256,19 @@ pub(crate) fn let_go_idle() {
     // 261: 7,450 MB of 7,191 in use, 724 MB of it free inside 64 blocks,
     // only 4 of them less than a quarter full).
     let past = memory.is_some_and(|[budget, used, ..]| budget > 0 && used > budget);
-    if most != u64::MAX || past {
-        compact_sparse(if past { 2 } else { 1 });
+    // Near the budget (from 96 % of it), blocks up to three quarters full
+    // are emptied too: run 280 stood at 7.1-7.2 GB of 7.19 with 1 GB free
+    // inside 50 blocks about 70 % full and none to give back, and frame
+    // generation stopped whenever the card went past its budget.
+    // There, the emptiest blocks are emptied whole (`crate::pool::drain`):
+    // run 281 moved copies out of every block less than three quarters full
+    // into others like them, and none emptied.
+    let near = memory.is_some_and(|[budget, used, ..]| budget > 0 && used > budget / 100 * 96);
+    crate::pool::drain(near && compact_on());
+    if near {
+        compact_sparse(None);
+    } else if most != u64::MAX || past {
+        compact_sparse(Some(if past { 2 } else { 1 }));
     }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
@@ -2363,6 +2380,14 @@ fn compact_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COMPACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether compaction also moves copies made level by level, whose tiles
+/// lie in nearly empty blocks (on unless `VICTORY_POOL_COMPACT_TILED=0`).
+#[cfg(windows)]
+fn tiled_compact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COMPACT_TILED").is_none_or(|v| v != "0"))
+}
+
 /// Since the start: host copies moved out of nearly empty blocks, and
 /// their bytes.
 #[cfg(windows)]
@@ -2383,7 +2408,14 @@ pub(crate) static COMPACTED: [std::sync::atomic::AtomicU64; 2] = [const { std::s
 /// (base 0, not made level by level): those are the ones whose slots are
 /// made again after the upload.
 #[cfg(windows)]
-fn compact_sparse(quarters: u64) {
+/// Diagnostics: copies found in blocks being emptied that do not move,
+/// by why: the title does not fill the texture, not placed, the host wrote
+/// it (counted at each look).
+#[cfg(feature = "diagnostics")]
+pub(crate) static UNMOVED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `None`: the copies in blocks being emptied (`crate::pool::drain`).
+fn compact_sparse(quarters: Option<u64>) {
     use std::sync::atomic::Ordering::Relaxed;
     const MOST: u64 = 32 << 20;
     if !compact_on() {
@@ -2401,14 +2433,37 @@ fn compact_sparse(quarters: u64) {
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+            #[cfg(feature = "diagnostics")]
+            if quarters.is_none() {
+                let draining = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(host, _)| {
+                    crate::pool::in_draining_block(windows::core::Interface::as_raw(&host.texture) as usize)
+                        || host.tiled.as_ref().is_some_and(crate::tiles::Tiled::in_draining_block)
+                });
+                if draining {
+                    let why = if !fills(&r.desc) { 0 } else if !r.host.placed.load(Relaxed) { 1 } else { 2 };
+                    UNMOVED[why].fetch_add(1, Relaxed);
+                }
+            }
             continue;
         }
         let old = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            // Copies made level by level too, by their tiles' blocks (made
+            // again, they are given tiles in fuller blocks as levels come).
+            // Not while an upload ahead of the lists is on its way into it:
+            // landing after the move, it would mark the texture's staging
+            // uploaded for the new copy, which then showed what its piece of
+            // the block last held (the waitress's face as confetti for a
+            // whole scene, runs 288 and 293).
             let fit = made.as_ref().is_some_and(|(host, _)| {
                 host.base == 0
-                    && host.tiled.is_none()
-                    && crate::pool::in_block_fuller_than_not(windows::core::Interface::as_raw(&host.texture) as usize, quarters)
+                    && !crate::texture::ahead::pending(host)
+                    && match (&host.tiled, quarters) {
+                        (None, Some(q)) => crate::pool::in_block_fuller_than_not(windows::core::Interface::as_raw(&host.texture) as usize, q),
+                        (None, None) => crate::pool::in_draining_block(windows::core::Interface::as_raw(&host.texture) as usize),
+                        (Some(tiled), Some(q)) => tiled_compact() && tiled.in_block_fuller_than_not(q),
+                        (Some(tiled), None) => tiled_compact() && tiled.in_draining_block(),
+                    }
             });
             if !fit {
                 continue;
@@ -2418,7 +2473,7 @@ fn compact_sparse(quarters: u64) {
             made.take()
         };
         let Some(old) = old else { continue };
-        let bytes = old.0.bytes;
+        let bytes = old.0.tiled.as_ref().map_or(old.0.bytes, crate::tiles::Tiled::given_bytes);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
         // The new copy now, in the fullest block it fits.
         if hosted(at as This, true).is_none() {

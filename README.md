@@ -48,6 +48,49 @@ the frame now is the one thread that submits the title's work to the card
 | GeForce RTX 3090 (24 GB), `a-publier@cd8dfc0` | The prison rendered. Two warm Series S runs averaged 545 and 532 ms per frame. The contributor reported 10.0 and 10.2 GB of VRAM in those runs. [Run settings and results](https://github.com/Belobug/VIctory-Belobug-AMD/issues/333) |
 | Intel Arc B580 (12 GB), revision unreported | Startup and initial menu navigation worked. Further menu interaction slowed to about 0.7 fps before D3D12 device removal. [Crash report](https://github.com/Belobug/VIctory-Belobug-AMD/issues/98) |
 
+### An 8 GB laptop: GeForce RTX 4060 Laptop (branch `nvidia-8gb-tuning`, 2026-12-01)
+
+The PC:
+
+| | |
+|---|---|
+| Machine | Lenovo laptop, model 83E2 |
+| CPU | Intel Core Ultra 9 185H (16 cores, 22 threads) |
+| System RAM | 32 GB LPDDR5x-7467 |
+| GPU | NVIDIA GeForce RTX 4060 Laptop, 8 GB. The WDDM budget is 7,191 MB; the card sits on PCIe 4.0 x8. |
+| Driver | 32.0.16.2140 |
+| OS | Windows 11 Home, build 26300 |
+
+The runs used the Series S profile and `scripts/play.ps1` with its defaults. DLSS
+Super Resolution and Frame Generation (2x) were on, and ray tracing was off.
+
+| | Result |
+|---|---|
+| Rendered frames | 10-11 fps (about 90 ms a frame) in the diner-window scene |
+| Shown frames with DLSS Frame Generation | 20-22 fps |
+| Video memory | 6.8-7.0 GB of the 7.19 GB budget, steady; no run went over it in the last ten |
+| Textures | clean in six runs in a row (291, 292, 294, 295, 300, 301) |
+| GPU hangs (device removed) | none since scattered tiles were made opt-in |
+
+What changed to get there:
+- The texture pool counts its free holes as room.
+- Near the budget, the pool empties its sparsest blocks whole and gives them back.
+- Scattered tiles are opt-in (`VICTORY_TILES_SCATTERED=1`); they caused GPU hangs.
+- Uploads ahead keep two threads; with four, one character's face showed confetti.
+- Frame Generation is on by default (`-NoFrameGen` turns it off).
+
+What limits the rendered frame rate is the card itself. Its shader units are busy
+100% of the time. The title's own GPU work takes about 73 ms a frame, spread over
+about 1,300 kinds of commands. The heaviest is the instance culling, at 11-14 ms.
+
+Measured without a gain:
+- DLSS Performance
+- Windows' BAR
+- textures capped at 1 GB
+- the 182 MB constants heap copied to video memory (`VICTORY_PORT_CONSTANTS=0`), at about 5 fps
+- constants copied into list memory in the card that the CPU maps (`VICTORY_SCRATCH_BAR_MB=256` with
+  `VICTORY_PORT_CBV_PLACE=0`, new and off by default), at 7-13 fps with few glitches (median 9.6)
+
 The 10.5 GB of VRAM in the RX 7900 XTX table is the usage reported for that run.
 Memory use and frame time depend on the scene and settings. The [ray-tracing notes](docs/fork-ray-tracing.md)
 describe which lighting paths run and the remaining rendering issues.

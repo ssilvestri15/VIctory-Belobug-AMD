@@ -2158,6 +2158,37 @@ impl<T> Spare<T> {
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+/// The most bytes of list scratch chunks made in the card's memory the CPU
+/// maps (`VICTORY_SCRATCH_BAR_MB`; 0, the default: none, all in upload
+/// memory as before). What lists put there (constant buffers copied at
+/// submission, tables, corners) the CPU only writes and shaders read: in
+/// upload memory every such read crosses the bus.
+fn scratch_bar_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_SCRATCH_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20)
+}
+
+/// Bytes of scratch chunks made in mapped card memory so far (never given
+/// back: chunks are pooled).
+static SCRATCH_BAR_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A scratch chunk of `size` bytes in mapped card memory, while under
+/// [`scratch_bar_most`].
+fn scratch_bar(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let most = scratch_bar_most();
+    if most == 0 || SCRATCH_BAR_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        if most != 0 {
+            SCRATCH_BAR_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, false);
+    if made.is_none() {
+        SCRATCH_BAR_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
         && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
@@ -2167,7 +2198,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = scratch_bar(host, size).map_or_else(|| host.upload_buffer(size), Some)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);

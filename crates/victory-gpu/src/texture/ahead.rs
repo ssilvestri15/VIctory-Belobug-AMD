@@ -217,11 +217,26 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    // Until it has landed: the list's own upload must not run beside it on
+    // another queue (the texture written by two queues at once). It waited
+    // a second at most, and with four threads (more on the copy queue at
+    // once) the waitress's face came out as confetti for a whole scene in
+    // two runs of seven (288, 293). Ten seconds at most, for a copy queue
+    // that does not come back; counted.
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    while way.iter().any(|(serial, _)| *serial == copy.serial) {
+        if started.elapsed().as_millis() >= WAIT_MOST_MS {
+            TIMED_OUT.fetch_add(1, Relaxed);
+            break;
+        }
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
+
+/// How long a list waits for an upload ahead of it at most (ms), and how
+/// many waits ran out since the start.
+const WAIT_MOST_MS: u128 = 10_000;
+static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// The copy queue and its threads, made on first use.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
@@ -371,12 +386,13 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(1000) {
             tracing::info!(
-                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists; turned down because: staging may not grow {}, too much on its way {}, flags {}, not common {}, grown {}, level by level {}, held {}, not fresh {}, host wrote {}, alias {}, taken already {}, no first staging {} (none {}, on demand {}, from a later level {}, uploaded before {}, not once {}) ({} threads, {} MB at most)",
+                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists ({} of those waits ran out); turned down because: staging may not grow {}, too much on its way {}, flags {}, not common {}, grown {}, level by level {}, held {}, not fresh {}, host wrote {}, alias {}, taken already {}, no first staging {} (none {}, on demand {}, from a later level {}, uploaded before {}, not once {}) ({} threads, {} MB at most)",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
                 STATS[5].load(Relaxed),
+                TIMED_OUT.load(Relaxed),
                 WHY[0].load(Relaxed), WHY[1].load(Relaxed), WHY[2].load(Relaxed), WHY[3].load(Relaxed), WHY[4].load(Relaxed), WHY[5].load(Relaxed),
                 WHY[6].load(Relaxed), WHY[7].load(Relaxed), WHY[8].load(Relaxed), WHY[9].load(Relaxed), WHY[10].load(Relaxed), WHY[11].load(Relaxed),
                 NO_STAGING[0].load(Relaxed), NO_STAGING[1].load(Relaxed), NO_STAGING[2].load(Relaxed), NO_STAGING[3].load(Relaxed), NO_STAGING[4].load(Relaxed),
@@ -390,6 +406,11 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
     }
     crate::descriptor::host::flip_now();
+}
+
+/// Whether an upload ahead of the lists is on its way into `copy`.
+pub(crate) fn pending(copy: &HostTexture) -> bool {
+    copy.ahead.load(Relaxed) == PENDING
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
