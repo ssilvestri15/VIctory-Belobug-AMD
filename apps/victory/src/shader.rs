@@ -120,6 +120,23 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                             insts.iter().map(|i| format_instruction(i, n.wave64)),
                                         );
                                     }
+                                    if std::env::var_os("VICTORY_TRAVERSALS").is_some() {
+                                        let (tests, found) = traversals(&insts, n.wave64);
+                                        if tests > 0 {
+                                            let covered: usize = found.iter().map(|t| t.tests).sum();
+                                            let hash = blake3::hash(&bytes).to_hex();
+                                            println!("TRAVERSALS #{} {}: {} node tests, {} loops covering {}", &hash[..16], source.label(), tests, found.len(), covered);
+                                            let lib = victory_shader::trace::loops(&insts, n.wave64);
+                                            let full = lib.iter().filter(|l| l.complete()).count();
+                                            println!("    library: {} loops, {} with everything a ray query needs", lib.len(), full);
+                                            for l in lib.iter().filter(|l| !l.complete()) {
+                                                println!("    incomplete: {l:?}");
+                                            }
+                                            for t in &found {
+                                                println!("    root {:#x} skip {:#x} head {:#x} join {:#x} tests {} commit [{}] ray {}", t.root, t.skip, t.head, t.join, t.tests, t.commit.join("; "), t.ray);
+                                            }
+                                        }
+                                    }
                                 }
                                 Err(e) => {
                                     let reason = match e {
@@ -159,7 +176,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     }
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
-                if verbose {
+                let only = std::env::var("VICTORY_DISASM_ONLY").ok();
+                let wanted = only.as_ref().is_none_or(|o| o.split(',').any(|h| blake3::hash(&bytes).to_hex().starts_with(h)));
+                if verbose && wanted {
                     // As a run's log and a replay name it (`hash=`).
                     let hash = blake3::hash(&bytes).to_hex();
                     println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
@@ -218,4 +237,92 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
         None => format!("<{:?} {:#x}>", i.encoding, i.opcode),
     };
     format!("    {:06x}: {:<44} {text}", i.offset, words.join(" "))
+}
+
+/// One traversal loop of a ray-tracing program (`VICTORY_TRAVERSALS=1`): the
+/// load of its structure's root pointer, the branch that skips it when the
+/// structure is empty, the loop's head and back edge, and where it joins.
+struct Traversal {
+    root: usize,
+    skip: usize,
+    head: usize,
+    join: usize,
+    tests: usize,
+    /// The first node test's operands (node, extent, origin, direction,
+    /// inverse direction), and the registers the commit of a hit writes
+    /// (six `v_mov_b32` in a row).
+    ray: String,
+    commit: Vec<String>,
+}
+
+/// The traversal loops of a decoded program, found by the shape the title's
+/// compiler gives them: `s_or_b32 sA, sA, 48` (the root's place in the
+/// structure's header), `s_load_dword sR` from there, `s_cmp_gt_i32 sR, 0`
+/// and `s_cbranch_scc0 SKIP`; later a backward `s_cbranch_scc0 HEAD` past the
+/// root load, then `s_branch JOIN`.
+fn traversals(insts: &[Instruction], wave64: bool) -> (usize, Vec<Traversal>) {
+    let text: Vec<String> = insts.iter().map(|i| if i.name().is_some() { i.text(wave64) } else { String::new() }).collect();
+    let target = |t: &str| t.rsplit("label_").next().and_then(|h| usize::from_str_radix(h.trim(), 16).ok());
+    let tests = text.iter().filter(|t| t.starts_with("image_bvh")).count();
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < insts.len() {
+        let t = &text[k];
+        if !(t.starts_with("s_or_b32") && t.ends_with(", 48")) {
+            k += 1;
+            continue;
+        }
+        let Some(load) = (k + 1..(k + 4).min(insts.len())).find(|&j| text[j].starts_with("s_load_dword s")) else {
+            k += 1;
+            continue;
+        };
+        let reg = text[load].trim_start_matches("s_load_dword ").split(',').next().unwrap_or("").to_owned();
+        let cmp = (load + 1..(load + 40).min(insts.len())).find(|&j| text[j] == format!("s_cmp_gt_i32 {reg}, 0"));
+        let Some(cmp) = cmp else {
+            k += 1;
+            continue;
+        };
+        let Some(sk) = (cmp + 1..(cmp + 12).min(insts.len())).find(|&j| text[j].starts_with("s_cbranch_scc0")) else {
+            k += 1;
+            continue;
+        };
+        let skip = target(&text[sk]).unwrap_or(0);
+        // The back edge: the last backward branch to a head between the root
+        // load and the skip target, followed by a branch out.
+        let root = insts[load].offset;
+        let mut found = None;
+        for j in sk + 1..insts.len() {
+            if insts[j].offset >= skip {
+                break;
+            }
+            if text[j].starts_with("s_cbranch")
+                && let Some(h) = target(&text[j])
+                && h > root
+                && h < insts[j].offset
+                && h < insts[sk].offset + 0x100
+                && j + 1 < insts.len()
+                && text[j + 1].starts_with("s_branch")
+            {
+                found = Some((h, target(&text[j + 1]).unwrap_or(0), j));
+            }
+        }
+        if let Some((head, join, back)) = found {
+            let inside = (load..back).filter(|&j| text[j].starts_with("image_bvh")).count();
+            let ray = (load..back).find(|&j| text[j].starts_with("image_bvh")).map(|j| text[j].clone()).unwrap_or_default();
+            let mut commit = Vec::new();
+            let mut j = load;
+            while j < back {
+                let run: Vec<usize> = (j..back).take_while(|&m| text[m].starts_with("v_mov_b32 v") && text[m].split(", ").nth(1).is_some_and(|x| x.starts_with('v'))).collect();
+                if run.len() >= 5 {
+                    commit = run.iter().map(|&m| text[m].trim_start_matches("v_mov_b32 ").to_owned()).collect();
+                }
+                j += run.len().max(1);
+            }
+            out.push(Traversal { root, skip, head, join, tests: inside, ray, commit });
+            k = back + 1;
+        } else {
+            k += 1;
+        }
+    }
+    (tests, out)
 }

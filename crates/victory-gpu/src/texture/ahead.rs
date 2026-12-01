@@ -86,6 +86,46 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Askings turned down, by why: staging may not grow, too much on its way,
+/// flags, not in the common state, grown, made level by level, held, not
+/// fresh, the host wrote it, an alias, taken already, no staging of its
+/// first upload ([`claim`]).
+static WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// Of those without a staging of their first upload: none made, on demand,
+/// from a level past the first, uploaded before, not once.
+static NO_STAGING: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether a first upload from a level past the texture's first is taken
+/// too (`VICTORY_AHEAD_LATER_LEVELS=1`; off). The title streams
+/// a texture's larger levels in later, and shows it from the levels it has:
+/// such uploads were all of those turned down (run 266: 15,368 of 16,087),
+/// and went into the lists, on the thread that records the frame. The copy
+/// is from that level on, as the lists' is ([`super::PreludeUpload::record`]).
+/// shortcut: off, for the waitress's face came out as coloured noise with it
+/// (run 271; gone with it off in run 272): a slot then shows a level of the
+/// host copy that was never written, which still holds what the pool's memory
+/// held before. Which view does that is not known yet.
+fn later_levels() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AHEAD_LATER_LEVELS").is_some_and(|v| v == "1"))
+}
+
+/// Threads that read, detile and copy (`VICTORY_AHEAD_THREADS`, 1 to 12;
+/// 2 unless said).
+fn threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_AHEAD_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(2, |n| n.clamp(1, 12))
+    })
+}
+
+/// Bytes on their way at most (`VICTORY_AHEAD_MB`; [`MOST`] unless said).
+fn most_bytes() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_AHEAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(MOST, |mb| mb.clamp(16, 2048) << 20))
+}
+
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
 pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
@@ -94,8 +134,9 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     workers()?;
-    let turned_down = || {
+    let turned_down = |why: usize| {
         STATS[4].fetch_add(1, Relaxed);
+        WHY[why].fetch_add(1, Relaxed);
         None
     };
     let copy = crate::resource::host_copy(resource)?;
@@ -105,31 +146,53 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
     // none while commit is short.)
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
-    if !crate::residency::allow_staging_growth(false)
-        || BYTES.load(Relaxed) >= most
-        || copy.flags() & 0x7 != 0
-        || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
-        || copy.tiled.is_some()
-        || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || !crate::pool::fresh(&copy.texture)
-        || super::host_wrote(resource as usize)
-        || crate::resource::alias_of(resource).is_some()
-    {
-        return turned_down();
+    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { most_bytes() };
+    let why = if !crate::residency::allow_staging_growth(false) {
+        Some(0)
+    } else if BYTES.load(Relaxed) >= most {
+        Some(1)
+    } else if copy.flags() & 0x7 != 0 {
+        Some(2)
+    } else if copy.state.load(Relaxed) != 0 {
+        Some(3)
+    } else if copy.grown.load(Relaxed) {
+        Some(4)
+    } else if copy.tiled.is_some() {
+        Some(5)
+    } else if copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        Some(6)
+    } else if !crate::pool::fresh(&copy.texture) {
+        Some(7)
+    } else if super::host_wrote(resource as usize) {
+        Some(8)
+    } else if crate::resource::alias_of(resource).is_some() {
+        Some(9)
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        return turned_down(why);
     }
     if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
-        return turned_down();
+        return turned_down(10);
     }
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
-    let Some(staging) = staging.filter(|s| {
-        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
-    }) else {
+    // (Why not, for the line: none at all, on demand, from a level past
+    // the first, uploaded before, not once.)
+    let not = match staging.as_ref() {
+        None => Some(0),
+        Some(s) if s.on_demand => Some(1),
+        Some(s) if s.first != s.level0 && !later_levels() => Some(2),
+        Some(s) if s.uploaded.load(Relaxed) => Some(3),
+        Some(s) if !s.once.load(Relaxed) => Some(4),
+        Some(_) => None,
+    };
+    let Some(staging) = staging.filter(|_| not.is_none()) else {
+        NO_STAGING[not.unwrap_or(0)].fetch_add(1, Relaxed);
         copy.ahead.store(LISTED, Relaxed);
-        return turned_down();
+        return turned_down(11);
     };
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
@@ -154,11 +217,26 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    // Until it has landed: the list's own upload must not run beside it on
+    // another queue (the texture written by two queues at once). It waited
+    // a second at most, and with four threads (more on the copy queue at
+    // once) the waitress's face came out as confetti for a whole scene in
+    // two runs of seven (288, 293). Ten seconds at most, for a copy queue
+    // that does not come back; counted.
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    while way.iter().any(|(serial, _)| *serial == copy.serial) {
+        if started.elapsed().as_millis() >= WAIT_MOST_MS {
+            TIMED_OUT.fetch_add(1, Relaxed);
+            break;
+        }
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
+
+/// How long a list waits for an upload ahead of it at most (ms), and how
+/// many waits ran out since the start.
+const WAIT_MOST_MS: u128 = 10_000;
+static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// The copy queue and its threads, made on first use.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
@@ -181,7 +259,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            for n in 0..threads() {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -306,14 +384,20 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
         let all = STATS[2].fetch_add(us, Relaxed) + us;
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
-        if n == 1 || n.is_multiple_of(5000) {
+        if n == 1 || n.is_multiple_of(1000) {
             tracing::info!(
-                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists ({} of those waits ran out); turned down because: staging may not grow {}, too much on its way {}, flags {}, not common {}, grown {}, level by level {}, held {}, not fresh {}, host wrote {}, alias {}, taken already {}, no first staging {} (none {}, on demand {}, from a later level {}, uploaded before {}, not once {}) ({} threads, {} MB at most)",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
-                STATS[5].load(Relaxed)
+                STATS[5].load(Relaxed),
+                TIMED_OUT.load(Relaxed),
+                WHY[0].load(Relaxed), WHY[1].load(Relaxed), WHY[2].load(Relaxed), WHY[3].load(Relaxed), WHY[4].load(Relaxed), WHY[5].load(Relaxed),
+                WHY[6].load(Relaxed), WHY[7].load(Relaxed), WHY[8].load(Relaxed), WHY[9].load(Relaxed), WHY[10].load(Relaxed), WHY[11].load(Relaxed),
+                NO_STAGING[0].load(Relaxed), NO_STAGING[1].load(Relaxed), NO_STAGING[2].load(Relaxed), NO_STAGING[3].load(Relaxed), NO_STAGING[4].load(Relaxed),
+                threads(),
+                most_bytes() >> 20
             );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -322,6 +406,11 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
     }
     crate::descriptor::host::flip_now();
+}
+
+/// Whether an upload ahead of the lists is on its way into `copy`.
+pub(crate) fn pending(copy: &HostTexture) -> bool {
+    copy.ahead.load(Relaxed) == PENDING
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what

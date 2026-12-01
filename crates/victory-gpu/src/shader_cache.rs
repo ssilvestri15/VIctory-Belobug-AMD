@@ -110,6 +110,11 @@ fn build() -> [u8; 32] {
         // served the translations an earlier run of the same
         // executable had cached with the switch unset.
         for name in [
+            "VICTORY_BVH_MISS",
+            // LOCAL: colours and image stores with NaN made 0.
+            "VICTORY_NAN_SCRUB",
+            // LOCAL (fxceless #1216): constant buffer slots marked.
+            "VICTORY_CONSTANT_MARKS",
             "VICTORY_WAVE_WIDE",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
@@ -138,6 +143,22 @@ fn build() -> [u8; 32] {
         // their key.
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        }
+        // And read through their own slots (`VICTORY_CBV_SLOTS=1`): without it
+        // here, runs with it were served the translations made without it
+        // (constant buffer reads of slots that hold raw views: black frames).
+        if victory_shader::emit::constants_in_slots() {
+            bytes.extend_from_slice(b"VICTORY_CBV_SLOTS=1");
+        }
+        // Traversal loops replaced by host ray queries (`VICTORY_RAYQUERY=1`).
+        if victory_shader::trace::on() {
+            bytes.extend_from_slice(b"VICTORY_RAYQUERY=1 v8: per-lane occlusion loops, sources only");
+            if std::env::var("VICTORY_RAYQUERY_INPLACE").is_ok_and(|v| v == "1") {
+                bytes.extend_from_slice(b"VICTORY_RAYQUERY_INPLACE=1");
+            }
+            if victory_shader::emit::stats_on() {
+                bytes.extend_from_slice(b"VICTORY_RAYQUERY_STATS=1");
+            }
         }
         bytes
     });
@@ -369,6 +390,11 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.half_views.len() as u32);
+    for &(slot, dword) in &s.half_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
     out
 }
 
@@ -439,6 +465,11 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.word()? as usize;
+    let mut half_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -450,6 +481,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+            half_views,
         },
         made_by,
     ))
@@ -486,6 +518,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            half_views: vec![(0, 8), (4, 0)],
         }
     }
 

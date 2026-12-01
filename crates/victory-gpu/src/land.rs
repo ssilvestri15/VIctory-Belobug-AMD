@@ -583,6 +583,11 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
+    // (`VICTORY_SKIP_WC_BACK`: memory the title only writes keeps the card's
+    // bytes on the card; title memory and `held` both stay as they were.)
+    if crate::declared::skip_back(title, end) {
+        return 0;
+    }
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
@@ -598,20 +603,35 @@ unsafe fn piece_at(
     if beside.is_none() {
         drop(reading);
         differing.fill(false);
+        // The first and the last stretch of a page that differ (from, bytes).
+        let (mut first_run, mut last_run) = (None, None);
         for_pages(title, parts, |from, n| {
             // SAFETY: the caller's.
             if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
                 differing[(title + from) / PAGE - base] = true;
+                first_run.get_or_insert((from, n));
+                last_run = Some((from, n));
             }
         });
-        let Some(first) = differing.iter().position(|&d| d) else {
+        let (Some(first_run), Some(last_run)) = (first_run, last_run) else {
             for_pages(title, parts, |_, _| count(stat::PAGES, 1));
             return 0;
         };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
-        let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
+        // The landing is told the bytes from the first that differs to the
+        // last (not their whole pages): what fills of constants beside such
+        // bytes ask (`crate::watch::landed_lately_fine`).
+        // SAFETY: the caller's; both stretches differ somewhere.
+        let (from, to) = unsafe {
+            let first = (0..first_run.1).find(|&i| now.add(first_run.0 + i).read_volatile() != held.add(first_run.0 + i).read_volatile());
+            let last = (0..last_run.1).rev().find(|&i| now.add(last_run.0 + i).read_volatile() != held.add(last_run.0 + i).read_volatile());
+            (title + first_run.0 + first.unwrap_or(0), title + last_run.0 + last.map_or(last_run.1, |i| i + 1))
+        };
         let opening = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let by = crate::watch::FINE_BY.with(|b| b.replace("land"));
         crate::watch::landing(from, to - from);
+        #[cfg(feature = "diagnostics")]
+        crate::watch::FINE_BY.with(|b| b.set(by));
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
@@ -676,6 +696,7 @@ unsafe fn piece_at(
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    crate::declared::put_back(title, (dwords * 4) as usize);
     dwords * 4
 }
 

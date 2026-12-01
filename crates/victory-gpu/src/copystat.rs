@@ -260,6 +260,25 @@ pub(crate) fn list_took(kind: Timed, wall: u64, noted: u64) {
     t.1 = t.1.min(wall);
 }
 
+/// Timing runs: the title queue each host list was last sent on (its kind:
+/// 0 direct, 2 compute, 3 copy), and the card's time of the noted commands
+/// of lists by that kind, and how many.
+static LIST_QUEUE: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+static BY_QUEUE_KIND: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+/// The host list at `list` is sent on a title queue of kind `kind`.
+pub(crate) fn list_queue(list: usize, kind: u32) {
+    LIST_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(list, kind);
+}
+
+/// The host list at `list` took `us` of noted commands on the card.
+pub(crate) fn list_queue_took(list: usize, us: u64) {
+    let kind = LIST_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&list).copied()).unwrap_or(0);
+    let e = &BY_QUEUE_KIND[(kind as usize).min(3)];
+    e[0].fetch_add(us, Relaxed);
+    e[1].fetch_add(1, Relaxed);
+}
+
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
@@ -879,6 +898,17 @@ fn log_memory() {
     {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let o = crate::pool::occupancy();
+        tracing::info!(
+            "memory in blocks, how full: {} blocks of textures, {} of them empty; {:.0} MB free inside the others              ({} of them less than a quarter full); {:.0} MB of pieces resting before reuse; moved out of nearly empty blocks (VICTORY_POOL_COMPACT, 0 turns it off): {} copies {:.0} MB; blocks emptied whole near the budget: {}, left for holding what does not move: {} (copies there that do not move, at each look: not filled by the title {}, not placed {}, written by the host {})",
+            o[0], o[1], o[2] as f64 / (1 << 20) as f64, o[4], o[3] as f64 / (1 << 20) as f64,
+            crate::resource::COMPACTED[0].load(Relaxed), crate::resource::COMPACTED[1].load(Relaxed) as f64 / (1 << 20) as f64,
+            crate::pool::DRAINED.load(Relaxed),
+            crate::pool::STUCK.load(Relaxed),
+            crate::resource::UNMOVED[0].load(Relaxed),
+            crate::resource::UNMOVED[1].load(Relaxed),
+            crate::resource::UNMOVED[2].load(Relaxed)
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
@@ -1007,6 +1037,26 @@ fn log_memory() {
         mb(kept[6]),
         big_blocks(),
     );
+    {
+        let o = crate::resource::overlap();
+        let mb = |b: u64| b as f64 / (1 << 20) as f64;
+        tracing::info!(
+            "memory, texture overlap: host copies the host renders to or writes {:.0} MB over {:.0} MB of              title memory ({} of them {:.0} MB share title memory with another); host copies the title              fills {:.0} MB over {:.0} MB of title memory ({} of them {:.0} MB share)",
+            mb(o[0][0]),
+            mb(o[0][1]),
+            o[0][2],
+            mb(o[0][3]),
+            mb(o[1][0]),
+            mb(o[1][1]),
+            o[1][2],
+            mb(o[1][3]),
+        );
+        let w: Vec<u64> = crate::resource::LEVELS_WHY.iter().map(|a| a.load(Relaxed)).collect();
+        tracing::info!(
+            "memory, levels on demand candidates: {} made level by level, {} not readable, {} under the floor,              {} holding every level, {} no reserved texture, {} not cut into tiles",
+            w[0], w[1], w[2], w[3], w[4], w[5]
+        );
+    }
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
@@ -1431,6 +1481,33 @@ pub(crate) fn log(frames: f64) {
             what.chars().take(700).collect::<String>()
         );
     }
+    {
+        let parts: Vec<String> = ["direct", "?", "compute", "copy"]
+            .iter()
+            .enumerate()
+            .filter_map(|(k, name)| {
+                let us = BY_QUEUE_KIND[k][0].swap(0, Relaxed);
+                let n = BY_QUEUE_KIND[k][1].swap(0, Relaxed);
+                (n > 0).then(|| format!("{name} queues {:.1} ms in {:.0} lists", us as f64 / 1e3 / frames, n as f64 / frames))
+            })
+            .collect();
+        let known: [usize; 4] = LIST_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or([0; 4], |m| {
+            let mut k = [0; 4];
+            for &kind in m.values() {
+                k[(kind as usize).min(3)] += 1;
+            }
+            k
+        });
+        if !parts.is_empty() || known.iter().any(|&n| n > 0) {
+            tracing::info!(
+                "  the card's time of the title's lists by the queue they were sent on (timing run), per frame: {}; host lists seen on direct/compute/copy queues: {}/{}/{}",
+                parts.join(", "),
+                known[0],
+                known[2],
+                known[3]
+            );
+        }
+    }
     // The lists of a timing run by kind: the title's, what of their time
     // their commands account for, and ours.
     let (timed, least) = std::mem::replace(&mut *LISTS_TIMED.lock().unwrap_or_else(|e| e.into_inner()), ([[0; 3]; 5], u64::MAX));
@@ -1491,7 +1568,11 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    // `VICTORY_GPU_TIMING_TOP=<n>`: that many lines instead of forty, to see
+    // how the rest of the card's time is spread.
+    static TOP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let top = *TOP.get_or_init(|| std::env::var("VICTORY_GPU_TIMING_TOP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40));
+    for (what, (n, us, longest)) in by.into_iter().take(top) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,

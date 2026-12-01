@@ -426,12 +426,21 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     len,
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
-                },
+                Step::Fill(_, src, len, to) => {
+                    let asked = read_blocked(written, *src, *len);
+                    // A place the title writes late: the CPU's copy, after
+                    // the wait ([`LATE`]).
+                    let late = asked && late(*src);
+                    if late {
+                        LATE_COUNT[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    Does::Fill {
+                        src: *src,
+                        len: *len,
+                        asked,
+                        to: to.is_some() && !late,
+                    }
+                }
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
                     Does::Read {
@@ -595,6 +604,77 @@ fn record(
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    /// `VICTORY_CARD_STEPS_CHECK=1` (diagnostics): a read-back copy of the
+    /// buffer between, and what each place of it was read from (title
+    /// address, place, bytes), compared with title memory at the landing.
+    #[cfg(feature = "diagnostics")]
+    check: Option<(ID3D12Resource, Vec<(usize, u64, usize, Vec<u8>)>, u64)>,
+}
+
+/// Whether the steps done on the card are checked against title memory
+/// when they land (`VICTORY_CARD_STEPS_CHECK=1`, diagnostics).
+#[cfg(feature = "diagnostics")]
+fn checking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: places checked, places whose bytes differed from title
+/// memory at the landing, and bytes that differed.
+#[cfg(feature = "diagnostics")]
+static CHECKED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Compares what the card read for each place with title memory now.
+#[cfg(feature = "diagnostics")]
+fn check_landed(back: &ID3D12Resource, places: &[(usize, u64, usize, Vec<u8>)], end: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut data = std::ptr::null_mut();
+    let range = D3D12_RANGE { Begin: 0, End: end as usize };
+    // SAFETY: a read-back buffer the landed list wrote.
+    if unsafe { back.Map(0, Some(&range), Some(&mut data)) }.is_err() || data.is_null() {
+        return;
+    }
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for (src, at, len, taken) in places {
+        let (src, at, len) = (*src, *at, *len);
+        // SAFETY: inside the buffer (`at + len <= end`); title memory the
+        // step read, mapped when it was taken.
+        let (card, title) = unsafe {
+            (
+                std::slice::from_raw_parts((data as *const u8).add(at as usize), len),
+                std::slice::from_raw_parts(src as *const u8, len),
+            )
+        };
+        CHECKED[0].fetch_add(1, Relaxed);
+        let differ = card.iter().zip(title).filter(|(a, b)| a != b).count();
+        // Against title memory as it was when the step was taken: what the
+        // CPU's copy would have read, unless flights wrote it since.
+        let from_taken = card.iter().zip(taken.iter()).filter(|(a, b)| a != b).count();
+        if from_taken > 0 {
+            CHECKED[3].fetch_add(1, Relaxed);
+            CHECKED[4].fetch_add(from_taken as u64, Relaxed);
+        }
+        if differ > 0 {
+            CHECKED[1].fetch_add(1, Relaxed);
+            CHECKED[2].fetch_add(differ as u64, Relaxed);
+            if TOLD.fetch_add(1, Relaxed) % 50 == 0 {
+                let zeros = card.iter().filter(|&&b| b == 0).count();
+                tracing::info!(
+                    address = format_args!("{src:#x}"),
+                    len,
+                    differ,
+                    card_zero_bytes = zeros,
+                    differ_from_taken = from_taken,
+                    differed_from_taken = CHECKED[3].load(Relaxed),
+                    checked = CHECKED[0].load(Relaxed),
+                    differed = CHECKED[1].load(Relaxed),
+                    "card steps check: a place read on the card differs from title memory at the landing"
+                );
+            }
+        }
+    }
+    // SAFETY: mapped above.
+    unsafe { back.Unmap(0, None) };
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -609,6 +689,57 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Places of title memory a fill reads that the title wrote again after
+/// the step was taken and before the flights it waited behind landed:
+/// constant buffers the title finishes after its submit call (the console's
+/// card reads them when it runs; the CPU's copy, after the wait, sees them
+/// too). Done on the card the fill took the bytes from before, and the
+/// skin and face passes read stale values (runs 104-105: every fill read
+/// exactly what title memory held when taken; 3 to 8 places of 176 to
+/// 32,304 bytes differed at the landing, the same ones every frame). By
+/// address: how many landings found it changed. From [`LATE_AFTER`] of
+/// them on, a fill of it is left to the CPU (`VICTORY_CARD_STEPS_LATE=1`;
+/// off by default). Run 109's hardware watch found those writes to be our
+/// CPU's copies of the title's buffer copies of later submissions (the
+/// console's card would also have run them after the draws that read the
+/// old bytes): the fills read the right bytes, and the faces' fault with
+/// card steps lies elsewhere. Kept as a switch for further runs.
+static LATE: Mutex<Option<HashMap<usize, (u32, usize)>>> = Mutex::new(None);
+
+/// Landings that must find a place changed before its fills are left to
+/// the CPU: a ring of constants is written at a new place each frame, a
+/// late place at the same one.
+const LATE_AFTER: u32 = 2;
+
+fn late_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_LATE").is_some_and(|v| v == "1"))
+}
+
+/// Whether fills of `src` are left to the CPU ([`LATE`]).
+fn late(src: usize) -> bool {
+    late_on()
+        && LATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|l| l.get(&src).is_some_and(|&(n, _)| n >= LATE_AFTER))
+}
+
+/// Whether title address `at` lies in a place [`LATE`] leaves to the CPU
+/// (for the writers' census: who writes it).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn is_late(at: usize) -> bool {
+    LATE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|l| l.iter().any(|(&src, &(n, len))| n >= LATE_AFTER && (src..src + len).contains(&at)))
+}
+
+/// Since the start: places found written late at a landing, and fills
+/// left to the CPU for it.
+static LATE_COUNT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -616,6 +747,8 @@ pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    /// The fills' places and their bytes when taken ([`LATE`]).
+    taken: Vec<(usize, Vec<u8>)>,
 }
 
 impl Taken {
@@ -639,6 +772,45 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
+        if !self.taken.is_empty() {
+            let mut changed = Vec::new();
+            for (src, bytes) in &self.taken {
+                // SAFETY: title memory a fill read, mapped when taken.
+                let now = unsafe { std::slice::from_raw_parts(*src as *const u8, bytes.len()) };
+                if now != bytes.as_slice() {
+                    let first = now.iter().zip(bytes).position(|(a, b)| a != b).unwrap_or(0);
+                    changed.push((*src, bytes.len(), first));
+                }
+            }
+            if !changed.is_empty() {
+                LATE_COUNT[0].fetch_add(changed.len() as u64, Ordering::Relaxed);
+                let mut late = LATE.lock().unwrap_or_else(|e| e.into_inner());
+                let late = late.get_or_insert_with(HashMap::default);
+                // (Ring places seen once each would pile up.)
+                if late.len() > 65_536 {
+                    late.retain(|_, (n, _)| *n >= LATE_AFTER);
+                }
+                for (src, len, _first) in changed {
+                    let (n, l) = late.entry(src).or_insert((0, len));
+                    *l = (*l).max(len);
+                    *n = n.saturating_add(1);
+                    if *n == LATE_AFTER {
+                        #[cfg(feature = "diagnostics")]
+                        crate::hwwatch::watch(src + _first);
+                        tracing::info!(
+                            address = format_args!("{src:#x}"),
+                            "a constant buffer the title writes after its submit: its fills are left to the CPU (VICTORY_CARD_STEPS_LATE)"
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some((back, places, end)) = self.own.check.as_ref()
+            && !places.is_empty()
+        {
+            check_landed(back, places, *end);
+        }
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
@@ -827,6 +999,26 @@ impl Host {
             }
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
+        #[cfg(feature = "diagnostics")]
+        let mut own = own;
+        #[cfg(feature = "diagnostics")]
+        if checking() {
+            if own.check.is_none() {
+                own.check = self.read_back_buffer(BETWEEN).map(|b| (b, Vec::new(), 0));
+            }
+            if let Some((back, places, len)) = own.check.as_mut() {
+                places.clear();
+                // SAFETY: title memory the steps read, mapped (`mapped`).
+                places.extend(ops.iter().map(|op| {
+                    let taken = unsafe { std::slice::from_raw_parts(op.from.1 as *const u8, op.len) }.to_vec();
+                    (op.from.1, op.at, op.len, taken)
+                }));
+                *len = end;
+                // SAFETY: an open list; the buffer between is a copy source
+                // after `record`, the read-back buffer a copy destination.
+                unsafe { own.list.list.CopyBufferRegion(&*back, 0, &own.between, 0, end) };
+            }
+        }
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
@@ -852,10 +1044,22 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
+        // The fills' bytes now, to find at the landing those the title
+        // writes late ([`LATE`]).
+        let taken = if late_on() {
+            ops.iter()
+                .filter(|op| !matches!(op.to, To::Copy(..)))
+                // SAFETY: title memory the fill reads, mapped (`mapped`).
+                .map(|op| (op.from.1, unsafe { std::slice::from_raw_parts(op.from.1 as *const u8, op.len) }.to_vec()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Some(Taken {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
+            taken,
         }))
     }
 
@@ -869,7 +1073,12 @@ impl Host {
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        Some(Own {
+            list,
+            between,
+            #[cfg(feature = "diagnostics")]
+            check: None,
+        })
     }
 }
 

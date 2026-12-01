@@ -116,6 +116,20 @@ pub enum Fields {
         lwe: bool,
         cache: Cache,
     },
+    /// A traversal loop replaced by a host ray query (`crate::trace`): the
+    /// scalar pair holding the structure's address (in 256-byte units when
+    /// `shifted`, else plus 48), the scalar of the lanes that ask for a ray,
+    /// the ray's VGPRs (node, extent, origin, direction, inverse direction)
+    /// and the hit's commit (destination, source).
+    Trace {
+        address: u8,
+        shifted: bool,
+        wants: u8,
+        ray: Vec<u8>,
+        commit: Vec<(u8, u8)>,
+        mask: u8,
+        per_lane: bool,
+    },
     /// FLAT, GLOBAL and SCRATCH.
     Flat {
         dst: Option<Operand>,
@@ -194,7 +208,12 @@ impl Instruction {
         let (w0, w1) = (w(0), w(1));
         let bit = |word: u32, n: u32| word >> n & 1 != 0;
         let cache = |glc, slc, dlc| Cache { glc, slc, dlc };
+        if self.encoding == Encoding::Trace {
+            let l = crate::trace::Loop::from_words(&self.words);
+            return Fields::Trace { address: l.address, shifted: l.shifted, wants: l.wants.unwrap_or(0), ray: l.ray, commit: l.commit, mask: l.mask, per_lane: l.per_lane };
+        }
         match self.encoding {
+            Encoding::Trace => unreachable!(),
             Encoding::Sop2 | Encoding::Sop1 | Encoding::Sopc => {
                 let (dst, src0, src1) = salu_dwords(name);
                 let sdst = scalar((w0 >> 16 & 0x7F) as u8, dst);

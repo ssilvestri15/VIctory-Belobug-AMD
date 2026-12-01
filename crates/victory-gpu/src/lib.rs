@@ -30,6 +30,7 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+pub mod declared;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -41,6 +42,8 @@ mod draw;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
+#[cfg(windows)]
+pub mod streamline;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -81,8 +84,10 @@ mod residency;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
-mod safecopy;
+pub mod safecopy;
 #[cfg(windows)]
+#[cfg(windows)]
+pub mod rtx;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
@@ -107,6 +112,8 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod watch;
+#[cfg(feature = "diagnostics")]
+mod hwwatch;
 #[cfg(windows)]
 mod texback;
 

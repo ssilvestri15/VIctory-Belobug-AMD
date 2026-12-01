@@ -394,6 +394,10 @@ pub(crate) struct State {
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
+    /// LOCAL (fxceless a35c557393): the formats of the views
+    /// [`State::set_targets`] bound (eight targets, then depth), for the
+    /// draws' pipelines (`crate::pipeline::host_pipeline_for`).
+    target_formats: crate::pipeline::host::TargetFormats,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
@@ -1170,6 +1174,16 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
+        // The formats of the host views, for the draws' pipelines (before
+        // the bind cache below, which can return early).
+        let mut formats = [0u32; 9];
+        for (i, (texture, desc)) in views.iter().take(8).enumerate() {
+            formats[i] = bound_format(*texture, desc.as_ref().map(|d| d.Format));
+        }
+        if let Some((texture, record)) = dsv.as_ref() {
+            formats[8] = bound_format(Some(*texture), record.depth_desc().as_ref().map(|d| d.Format));
+        }
+        self.target_formats = formats;
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
@@ -1447,7 +1461,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -1633,7 +1647,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let made = self.tables(list, &t.tables, &t.host.half_views, compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2354,11 +2368,20 @@ impl State {
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
         // (`took` is since the last pass, of any heap and list: several a
-        // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
-        // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
+        // frame; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
+        // `VICTORY_RELOOK_MS` (20,000 unless said; 4,000 before, from the
+        // VIctory-NVIDIA fork): at 4,000 the opening cutscene looked at its
+        // ~20,000 slots waiting for their memory every 16 frames, most of
+        // the pass's time, while slots never looked at waited. The
+        // runtime's mappings already make a slot due; these looks are only
+        // for what that does not tell.
+        static RELOOK_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let relook = *RELOOK_MS.get_or_init(|| {
+            std::env::var("VICTORY_RELOOK_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20_000)
+        });
         let most = match look_ms() {
             Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
-            None => (4000 / took).clamp(16, 256),
+            None => (relook / took).clamp(16, 1024),
         };
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
@@ -2412,10 +2435,24 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
+        #[cfg(feature = "diagnostics")]
+        let (due_count, spent_before) = (due.len() as u64, SPENT.load(Ordering::Relaxed));
+        #[cfg(feature = "diagnostics")]
+        let mut taken = 0u64;
+        #[cfg(feature = "diagnostics")]
+        let mut stop = 0usize;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = if SPENT.load(Ordering::Relaxed) >= bytes_at_most { 1 } else { 2 };
+                }
                 served = false;
                 break;
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                taken += 1;
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -2674,6 +2711,40 @@ impl State {
                 use crate::texlate::{Kind, note};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
+                // Slots with their memory there brought up to date late:
+                // what kept them (`VICTORY_SLOW_SLOTS=<ms>`, diagnostics).
+                #[cfg(feature = "diagnostics")]
+                {
+                    static SLOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                    static TOLD: AtomicU64 = AtomicU64::new(0);
+                    let slow = *SLOW.get_or_init(|| {
+                        std::env::var("VICTORY_SLOW_SLOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+                    });
+                    let ms = crate::host::now_ms().saturating_sub(since);
+                    if slow > 0
+                        && since != 0
+                        && !waited
+                        && ms >= slow
+                        && {
+                            // One in 97 of them, over the whole run.
+                            let n = TOLD.fetch_add(1, Ordering::Relaxed);
+                            n % 97 == 0 && n / 97 < 600
+                        }
+                        && let Some((written, due, looks, tabled)) = host.texture_slot_story(index, frame)
+                    {
+                        tracing::info!(
+                            slot = index,
+                            ms,
+                            frame,
+                            written,
+                            due,
+                            looks,
+                            tabled,
+                            on_time,
+                            "slow slot: memory there, brought up to date late"
+                        );
+                    }
+                }
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
@@ -2760,6 +2831,39 @@ impl State {
         }
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+        }
+        // What the passes did (diagnostics): a line every 100 passes.
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::Mutex;
+            // passes, due, taken, bytes, µs, stops (none, bytes, time), most due
+            static SUM: Mutex<[u64; 9]> = Mutex::new([0; 9]);
+            let mut sum = SUM.lock().unwrap_or_else(|e| e.into_inner());
+            sum[0] += 1;
+            sum[1] += due_count;
+            sum[2] += taken;
+            sum[3] += SPENT.load(Ordering::Relaxed).saturating_sub(spent_before);
+            sum[4] += began.elapsed().as_micros() as u64;
+            sum[5 + stop] += 1;
+            sum[8] = sum[8].max(due_count);
+            if sum[0] >= 100 {
+                let n = sum[0] as f64;
+                tracing::info!(
+                    passes = sum[0],
+                    due_mean = format_args!("{:.0}", sum[1] as f64 / n),
+                    due_most = sum[8],
+                    taken_mean = format_args!("{:.0}", sum[2] as f64 / n),
+                    mb_mean = format_args!("{:.1}", sum[3] as f64 / n / 1048576.0),
+                    ms_mean = format_args!("{:.2}", sum[4] as f64 / n / 1000.0),
+                    stopped_by_bytes = sum[6],
+                    stopped_by_time = sum[7],
+                    finished = sum[5],
+                    budget_mb = bytes_at_most >> 20,
+                    span_ms = span.as_millis() as u64,
+                    "texture passes"
+                );
+                *sum = [0; 9];
+            }
         }
     }
 
@@ -2869,8 +2973,12 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let ev = self.event_begin(list, "dispatch");
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        event_end(list, ev);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3009,6 +3117,21 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+    }
+
+    /// Diagnostics (`VICTORY_GPU_EVENTS=1`): opens a GPU event named for
+    /// this command and its pipeline, so a GPU trace (Nsight, PIX) times
+    /// each shader; whether one was opened.
+    #[cfg(feature = "diagnostics")]
+    fn event_begin(&self, list: &HostList, kind: &str) -> bool {
+        if !gpu_events() {
+            return false;
+        }
+        let name = crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.to_string());
+        let text: Vec<u16> = format!("{kind} {name}").encode_utf16().chain([0]).collect();
+        // SAFETY: an open list; the name is copied when recorded.
+        unsafe { list.list.BeginEvent(0, Some(text.as_ptr().cast()), 2 * text.len() as u32) };
+        true
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3410,10 +3533,18 @@ impl State {
     /// once: its constant data is copied at submission either way, and the
     /// big tables the world binds would otherwise take hundreds of slots per
     /// draw, wrapping the dynamic slots onto lists not yet submitted.
+    ///
+    /// `half`: the table descriptors the shader moves sixteen bits a
+    /// channel as unsigned integers (`HostShader::half_views`). A table
+    /// with a 16-bit float or signed buffer view at one of them is made
+    /// afresh as well, with that view in the unsigned format of the same
+    /// layout (`descriptor::host::half_view`): the title's own slot keeps
+    /// the title's format for the shaders that read it as floats.
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
         plan: &TablePlan,
+        half: &[(u8, u32)],
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
@@ -3430,6 +3561,39 @@ impl State {
                 };
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            }
+        }
+        // The descriptors the shader moves sixteen bits a channel as
+        // unsigned integers (`HostShader::half_views`): a table with a
+        // 16-bit float or signed buffer view at one of them is made afresh,
+        // with that view in the unsigned format of the same layout
+        // (`descriptor::host::half_view`); the title's own slot keeps the
+        // title's format for the shaders that read it as floats. (Port of
+        // the VIctory-NVIDIA fork's 77e13a9: the face network's halves read
+        // as floats came back as zeros on NVIDIA.)
+        let halved = |state: &Self, slot: u8, at: u32| -> Option<View> {
+            if !half.contains(&(slot, at)) {
+                return None;
+            }
+            let Some(&Root::Table(table)) = state.roots_ref(compute).get(usize::from(slot)) else {
+                return None;
+            };
+            crate::descriptor::host::half_view(&crate::descriptor::view(table + u64::from(at) * 4)?)
+        };
+        for &(slot, at) in half {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let Some(view) = crate::descriptor::view(table + u64::from(at) * 4) else {
+                continue;
+            };
+            if crate::descriptor::host::half_view(&view).is_some() {
+                fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            } else if let Some(format) = crate::descriptor::host::half_inexact(&view) {
+                once!(
+                    format,
+                    "a shader moves a buffer's 16-bit channels as integers through a view whose values the console converts: they are read and written unconverted"
+                );
             }
         }
         for &(g, e) in &plan.direct {
@@ -3471,6 +3635,15 @@ impl State {
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 })
                 .collect();
+            // The descriptors the shader moves halves through are made too,
+            // and the table reaches them: they may lie past the range starts
+            // the entries give (a range of several views names only its
+            // first; review on #927).
+            selected.extend(
+                half.iter()
+                    .filter(|&&(s, _)| s == slot)
+                    .map(|&(_, at)| at / 8),
+            );
             selected.sort_unstable();
             selected.dedup();
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
@@ -3488,6 +3661,11 @@ impl State {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    // (Another table than the same slots made for a shader
+                    // that reads them in the title's formats.)
+                    if half.contains(&(slot, k * 8)) {
+                        h.add([u32::MAX, slot.into(), k]);
+                    }
                 }
                 (table, n, h.0)
             };
@@ -3577,6 +3755,7 @@ impl State {
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
+                    && !half.contains(&(slot, k * 8))
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
@@ -3624,7 +3803,33 @@ impl State {
                         if crate::port_cbv::in_place_on() {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                    if raw_at_on() && host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                        crate::port_cbv::in_place(size);
+                                        continue;
+                                    }
+                                    // No raw twin (a host heap capped at
+                                    // 1,000,000 views, NVIDIA, has no room
+                                    // for them): a constant buffer view
+                                    // where the bytes are, if they start on
+                                    // 256 and the view ends in the buffer.
+                                    // The card then reads them when it
+                                    // runs, behind what flights before it
+                                    // wrote there (the skinning passes
+                                    // write this heap and declare nothing:
+                                    // a copy on the CPU with the relay's
+                                    // second stage read them before those
+                                    // landed: faces black or blank).
+                                    // `VICTORY_CBV_IN_PLACE=0`: copied.
+                                    let gpu = shadow.gpu(address);
+                                    // SAFETY: a live buffer.
+                                    let base = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+                                    if cbv_in_place()
+                                        && gpu >= base
+                                        && gpu.is_multiple_of(256)
+                                        && gpu - base + u64::from(crate::descriptor::host::constant_bytes_of(size))
+                                            <= shadow.width()
+                                    {
+                                        host.constant_at(index, &shadow.buffer, gpu, size);
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }
@@ -3642,7 +3847,10 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        match halved(self, slot, k * 8) {
+                            Some(shown) => host.make_at(index, &shown),
+                            None => host.make_at(index, &view),
+                        }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -3753,6 +3961,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::streamline::hudless_wanted() {
+            self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -3767,11 +3978,15 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            let ev = self.event_begin(list, "draw");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            event_end(list, ev);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -3780,6 +3995,27 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// With frame generation (`crate::streamline`), before a draw into one
+    /// colour target without depth: if the target is one the title presents,
+    /// the draw is told there, where the colour without the interface is
+    /// copied in front of the title's interface composite. `triangle`: one
+    /// triangle, one instance (the composite's shape).
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::streamline::before_target_draw(list, target as This, p, triangle);
     }
 
     /// Whether the bound pipeline completes rectangles itself, in the
@@ -3862,6 +4098,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        if crate::streamline::hudless_wanted() {
+            self.before_shown_target(list, false);
+        }
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !self.completes_rects();
@@ -3872,11 +4111,15 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            let ev = self.event_begin(list, "indexed");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            event_end(list, ev);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4160,6 +4403,8 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        #[cfg(feature = "diagnostics")]
+        let ev = self.event_begin(list, "indirect");
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -4172,6 +4417,8 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        event_end(list, ev);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -4276,6 +4523,18 @@ pub(crate) fn view_kind(view: &View) -> Option<ResourceType> {
         View::Shader(..) | View::Placed(false, ..) => Some(ResourceType::Srv),
         View::Unordered(..) | View::Placed(true, ..) => Some(ResourceType::Uav),
         _ => None,
+    }
+}
+
+/// LOCAL (fxceless a35c557393): the format of a host view of `texture`
+/// whose description names `described`: that one, else the texture's own
+/// (what the host gives a view without a format); 0 if neither is known.
+fn bound_format(texture: Option<&ID3D12Resource>, described: Option<DXGI_FORMAT>) -> u32 {
+    match (described, texture) {
+        (Some(format), _) if format.0 != 0 => format.0 as u32,
+        // SAFETY: a live texture.
+        (_, Some(texture)) => unsafe { texture.GetDesc() }.Format.0 as u32,
+        _ => 0,
     }
 }
 
@@ -4693,6 +4952,22 @@ fn frame_ms(frame: u64, now: u64) -> u64 {
     (last.2 as u64).max(1)
 }
 
+/// Whether a table's constant buffer in title memory in place is given as a
+/// raw view of its bytes (`VICTORY_CBV_RAW_AT`, on; 0: only as a constant
+/// buffer view on 256 bytes, else copied). For bisecting.
+fn raw_at_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_RAW_AT").is_none_or(|v| v != "0"))
+}
+
+/// Whether a table's constant buffer in title memory in place that has no
+/// raw twin is given to the card where it is when it starts on 256 bytes
+/// (`VICTORY_CBV_IN_PLACE`, on; 0: copied at submission as before).
+fn cbv_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_IN_PLACE").is_none_or(|v| v != "0"))
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -4765,5 +5040,22 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// Whether each draw and dispatch is wrapped in a GPU event
+/// (`VICTORY_GPU_EVENTS=1`).
+#[cfg(feature = "diagnostics")]
+fn gpu_events() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_EVENTS").is_some_and(|v| v == "1"))
+}
+
+/// Closes the event [`State::event_begin`] opened.
+#[cfg(feature = "diagnostics")]
+fn event_end(list: &HostList, began: bool) {
+    if began {
+        // SAFETY: an open list with an event open.
+        unsafe { list.list.EndEvent() };
     }
 }

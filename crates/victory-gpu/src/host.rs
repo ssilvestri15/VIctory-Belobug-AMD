@@ -266,6 +266,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         return Ok(());
     }
     let started = std::time::Instant::now();
+    let share = mapped_share();
+    // Read after the memory was made, before the lock (`VICTORY_MAPPED_SHARE`).
+    let seen = ISSUED.load(Ordering::SeqCst);
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
@@ -311,12 +314,35 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        if share {
+            // A copy sent after this memory was made covers it: the first one
+            // numbered after `seen` was sent after this call read `seen`.
+            let target = if a.value > seen {
+                MAPPED_SHARED.fetch_add(1, Ordering::Relaxed);
+                seen + 1
+            } else {
+                ISSUED.store(a.value + 1, Ordering::SeqCst);
+                a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+                a.value += 1;
+                a.queue.Signal(&a.fence, a.value)?;
+                a.value
+            };
+            let fence = a.fence.clone();
+            // Waited for without the lock, so that others may share this copy
+            // or send theirs (a null event: the call returns once it is reached).
+            drop(aside);
+            if fence.GetCompletedValue() < target {
+                fence.SetEventOnCompletion(target, HANDLE::default())?;
+            }
+        } else {
+            ISSUED.store(a.value + 1, Ordering::SeqCst);
+            a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+            a.value += 1;
+            a.queue.Signal(&a.fence, a.value)?;
+            if a.fence.GetCompletedValue() < a.value {
+                a.fence.SetEventOnCompletion(a.value, a.event)?;
+                WaitForSingleObject(a.event, INFINITE);
+            }
         }
     }
     let us = started.elapsed().as_micros() as u64;
@@ -326,12 +352,34 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms; {} of them shared a copy another call sent (VICTORY_MAPPED_SHARE)",
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
+            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0,
+            MAPPED_SHARED.load(Ordering::Relaxed)
         );
     }
     Ok(())
+}
+
+/// The copies [`mapped`] has sent (the aside queue's fence value, set just
+/// before each is sent).
+static ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The calls of [`mapped`] that waited for a copy another call sent.
+static MAPPED_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_MAPPED_SHARE=1`: calls of [`mapped`] at the same time wait for
+/// one copy instead of one each in turn, and wait without the lock. Each call
+/// sent its own and waited for it under one lock: 97,400 in a run of 6
+/// minutes in the world, 42 s, the longest 542 ms (RTX 4060 Laptop,
+/// 2026-11-27, run 4). A copy sent after the memory was made covers it as
+/// one of its own would.
+fn mapped_share() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_MAPPED_SHARE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_SHARE").is_some_and(|v| v == "1"))
 }
 
 /// Times, microseconds and the longest of [`mapped`].
@@ -725,15 +773,17 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !(trail_on() || dred_any()) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
-    }
+    ONCE.call_once(|| {
+        tracing::error!("when the host device went: {}", removal_context());
+        if dred_any() {
+            let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
+            tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        }
+    });
 }
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -943,6 +993,25 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// Diagnostics (`VICTORY_AB=..,VICTORY_D3D12_QUIET`): whether the runtime
+/// may have the driver compile shaders again on its "D3D Background
+/// Thread"s, changed while the title runs. On an RTX 4060 Laptop four of
+/// them took 250 s of the processors' time in two minutes (2026-11-27, run
+/// 3); `VICTORY_D3D12_BACKGROUND=0` switches them off from the start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn background_work(allowed: bool) {
+    let Some(host) = made_host() else { return };
+    let Ok(device6) = host.device.cast::<ID3D12Device6>() else { return };
+    let mode = if allowed {
+        D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED
+    } else {
+        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK
+    };
+    // SAFETY: a live device; no events or tokens asked for.
+    let set = unsafe { device6.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) };
+    tracing::info!(allowed, ok = set.is_ok(), "the host's background shader work changed (VICTORY_D3D12_QUIET)");
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -1057,10 +1126,16 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        // Streamline is given the device (DLSS, `VICTORY_DLSS`); for frame
+        // generation (`VICTORY_FRAMEGEN`) the direct queue is made through
+        // its device proxy (`crate::streamline`, from the VIctory-NVIDIA fork).
+        let queue: ID3D12CommandQueue = match crate::streamline::device_made(&device) {
+            Some(queue) => queue,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -1385,6 +1460,12 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// The upscaling (`crate::streamline`) recorded in the list, noted for
+    /// the present after its submission; 0 for none.
+    upscale: std::sync::atomic::AtomicU64,
+    /// The copy of the colour without the interface (`crate::streamline`)
+    /// recorded in the list, noted likewise; 0 for none.
+    hudless: std::sync::atomic::AtomicU64,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -2077,6 +2158,37 @@ impl<T> Spare<T> {
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+/// The most bytes of list scratch chunks made in the card's memory the CPU
+/// maps (`VICTORY_SCRATCH_BAR_MB`; 0, the default: none, all in upload
+/// memory as before). What lists put there (constant buffers copied at
+/// submission, tables, corners) the CPU only writes and shaders read: in
+/// upload memory every such read crosses the bus.
+fn scratch_bar_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_SCRATCH_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20)
+}
+
+/// Bytes of scratch chunks made in mapped card memory so far (never given
+/// back: chunks are pooled).
+static SCRATCH_BAR_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A scratch chunk of `size` bytes in mapped card memory, while under
+/// [`scratch_bar_most`].
+fn scratch_bar(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let most = scratch_bar_most();
+    if most == 0 || SCRATCH_BAR_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        if most != 0 {
+            SCRATCH_BAR_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, false);
+    if made.is_none() {
+        SCRATCH_BAR_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
         && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
@@ -2086,7 +2198,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = scratch_bar(host, size).map_or_else(|| host.upload_buffer(size), Some)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -2641,6 +2753,15 @@ pub(crate) fn relay() -> bool {
     *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
 }
 
+/// With the relay's second stage: whether [`late_most`] lists in the air
+/// settle them all, as the first stage does (`VICTORY_RELAY_MOST_SETTLES=1`),
+/// instead of waiting until there are fewer. The title's CPU then finds
+/// every flight's copy-back in its memory from time to time.
+fn most_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_MOST_SETTLES").is_some_and(|v| v == "1"))
+}
+
 /// The relay's second stage (`VICTORY_RELAY=2`): a submission that reads
 /// title memory a flight's shaders may write (a title buffer copy, a fill
 /// of upload memory, a texture) waits only until the flights that declared
@@ -2885,7 +3006,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
-const WHY_SYNC: usize = 2;
+pub(crate) const WHY_SYNC: usize = 2;
 const WHY_CARD_DONE: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
@@ -2989,12 +3110,18 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_FILL_TITLE").ok().as_deref() {
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") => 3,
         _ => 0,
     });
     #[cfg(feature = "diagnostics")]
     let mode = crate::ab::pick("VICTORY_FILL_TITLE").map_or(mode, |on| if on { 2 } else { 0 });
     if mode == 0 || len > SMALL {
         return false;
+    }
+    // 3: by the 256-byte parts shaders' writes landed in, not by page (a few
+    // hundred bytes of constants in a page shaders write elsewhere).
+    if mode == 3 {
+        return !crate::watch::landed_lately_fine(src, len);
     }
     !crate::watch::landed_lately(src, len, 600) || mode == 1 && crate::watch::written_since_taken(src, len)
 }
@@ -3893,6 +4020,13 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+
+/// Whether title address `at` is in a constant buffer the title writes
+/// after its submit (`card_steps`' LATE), for the writers' census.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn late_cb(at: usize) -> bool {
+    card_steps::is_late(at)
+}
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -4321,6 +4455,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                upscale: std::sync::atomic::AtomicU64::new(0),
+                hudless: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -4895,6 +5031,11 @@ impl Host {
                                     continue;
                                 }
                             }
+                            // (`VICTORY_SKIP_WC_BACK`: what stays on the card
+                            // is not fetched either.)
+                            if crate::declared::skip_back(r.shadow.start_address() + lo, hi - lo) {
+                                continue;
+                            }
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
@@ -5263,6 +5404,9 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                if lo < hi && crate::declared::skip_back(r.shadow.start_address() + lo, hi - lo) {
+                    continue;
+                }
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
@@ -5373,6 +5517,13 @@ impl Host {
         let _ = self.submit(runs, &[], false);
     }
 
+    /// Runs a closed internal host list synchronously without draining the
+    /// title's queues (`crate::streamline`): deadlock-safe from the threads
+    /// that record lists.
+    pub(crate) fn execute_sync_internal(&self, list: &HostList) {
+        let _ = self.submit(&[list], &[], false);
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
     /// They join the line of flights and are settled, with the others in
@@ -5452,7 +5603,7 @@ impl Host {
             self.settle(&mut submitted, WHY_WRITES);
         } else if sizes {
             self.settle(&mut submitted, WHY_READ);
-        } else if most && relay_exact() {
+        } else if most && relay_exact() && !most_settles() {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else if most {
@@ -5717,6 +5868,17 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Upscalings these lists recorded (`crate::streamline`), in order.
+        for run in runs {
+            let id = run.take_upscale();
+            if id != 0 {
+                crate::streamline::submitted(id);
+            }
+            let id = run.take_hudless();
+            if id != 0 {
+                crate::streamline::hudless_submitted(id);
+            }
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6074,6 +6236,7 @@ impl Host {
                         crate::copystat::command_took(&op, ms);
                         noted += ms;
                     }
+                    crate::copystat::list_queue_took(std::ptr::from_ref(runs[run]) as usize, (noted * 1e3) as u64);
                 }
                 crate::copystat::list_took(_kind, wall, (noted * 1e3) as u64);
             }
@@ -6975,7 +7138,16 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload {
+            // Only one cut from a block, or one with tiles (levels on
+            // demand, which may be cut from blocks too): a committed
+            // texture cannot take an aliasing barrier, and one there was
+            // the end of runs 193 and 198 (textures the pool does not take,
+            // made committed).
+            if crate::pool::on()
+                && *first_upload
+                && (copy.tiled.is_some()
+                    || crate::pool::in_block(windows::core::Interface::as_raw(&copy.texture) as usize))
+            {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -7565,6 +7737,32 @@ impl HostList {
     }
 
     /// Whether this is the first time since the reset that the list asks
+    /// The list recorded upscaling `id` (`crate::streamline`).
+    pub(crate) fn mark_upscale(&self, id: u64) {
+        self.upscale.store(id, Ordering::Relaxed);
+    }
+
+    /// The upscaling the list recorded, taken (0 for none).
+    pub(crate) fn take_upscale(&self) -> u64 {
+        self.upscale.swap(0, Ordering::Relaxed)
+    }
+
+    /// The list recorded copy `id` of the colour without the interface
+    /// (`crate::streamline`, frame generation).
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    /// The copy the list recorded (0 for none).
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::hudless`], taken.
+    pub(crate) fn take_hudless(&self) -> u64 {
+        self.hudless.swap(0, Ordering::Relaxed)
+    }
+
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
@@ -8810,7 +9008,14 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    if !title_dst {
+        crate::declared::note_read(src as usize, len, std::panic::Location::caller());
+    } else {
+        // (A write of ours into a page left guarded on the card.)
+        crate::declared::release(dst as usize, len);
+    }
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -9195,7 +9400,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -9365,6 +9570,7 @@ impl Meter {
                 "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
             );
             crate::shadow::exact_line(frames);
+            crate::streamline::line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
@@ -9453,7 +9659,7 @@ impl Meter {
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
                          {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
-                         {} made slots found unmapped and made null",
+                         {} made slots found unmapped and made null, {} ranges of the same pages at other addresses",
                         crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
@@ -9461,7 +9667,8 @@ impl Meter {
                         crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
-                        crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                        crate::descriptor::host::STALE[4].load(Ordering::Relaxed),
+                        crate::descriptor::host::STALE[5].load(Ordering::Relaxed)
                     );
                 }
                 tracing::info!(
@@ -9570,6 +9777,19 @@ impl Meter {
                         put[2] / 1e6,
                         put[3]
                     );
+                    tracing::info!(
+                        "what shaders wrote put into title memory per frame, by what the title declared of that memory: {}",
+                        crate::declared::put_back_text(frames)
+                    );
+                    if let Some(text) = crate::declared::writers_text(frames) {
+                        tracing::info!("{text}");
+                    }
+                    if let Some(text) = crate::declared::copiers_text() {
+                        tracing::info!("{text}");
+                    }
+                    if let Some(text) = crate::declared::blocks_text() {
+                        tracing::info!("{text}");
+                    }
                     traffic::line(copy_stats_frames);
                     crate::copystat::log(copy_stats_frames);
                     for (why, n) in drops.iter().take(40) {
@@ -9919,7 +10139,20 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // Frame generation (`crate::streamline`): the frame's markers,
+            // constants and tags.
+            let presenting = crate::streamline::present_begins(
+                frame,
+                crate::streamline::Planes {
+                    base: (texture, state_u32),
+                    overlay: overlay.filter(|_| composed),
+                    size: [width, height],
+                },
+            );
+            let called = crate::streamline::present_called(&presenting);
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::streamline::present_returned(called);
+            crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -9932,6 +10165,13 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Lets the swap chain and what presents with it go, once everything
+    /// sent has run (before Streamline is shut down).
+    pub(crate) fn drop_presenter(&self) {
+        settle_now(WHY_SYNC);
+        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn presenter(
@@ -9961,9 +10201,33 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS: Streamline's proxy of
+            // it, for its present hook; `crate::streamline`.)
+            // With frame generation, through Streamline's factory proxy and
+            // on its queue proxy: the swap chain is its proxy. Else, with
+            // `VICTORY_STREAMLINE_PRESENT=1` (DLSS), Streamline's proxy of it
+            // for its present hook.
+            let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+            });
+            let swap_chain = match proxied {
+                Some(Ok(swap_chain)) => {
+                    crate::streamline::swap_chain_made(true, None);
+                    // Frame generation must be off across a change between
+                    // windowed and full screen (Streamline's guide, 12.0).
+                    if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
+                        let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                    }
+                    swap_chain
+                }
+                Some(Err(e)) => {
+                    crate::streamline::swap_chain_made(false, Some(&e));
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                }
+                None => crate::streamline::present_hooked(
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                ),
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
